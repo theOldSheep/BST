@@ -55,15 +55,23 @@ Feature RNN model with attention logit norm, lambda attention blocks and Muon op
 
 ## Stargraph - visualization and evaluation
 
-To print median true-token probability and accuracy by token position from a
-checkpoint, run:
+During training, if file logging is enabled, the evaluation metrics will be saved under the output directory.
+The evaluation metrics includes median true-token probability and accuracy by token position.
+To manually validate a previously saved checkpoint, use the materialized config saved beside that checkpoint to evaluate (on the same data split as the training):
 
-> python inference.py --config config/preset/bst_vanilla.yaml --checkpoint_path out/REPLACE_THIS/ckpt.pt --evaluate --num_samples 100
+> python inference.py --config out/REPLACE_THIS/materialized_config.yaml --checkpoint_path out/REPLACE_THIS/ckpt.pt --evaluate --num_samples 100
+
 
 
 When file logging is enabled, visualize pair accuracy metric with:
 
-> python visualize_pair_accuracy.py out/REPLACE_THIS/version_0/metrics.csv
+> python visualize_pair_accuracy.py "out/RUN_A"
+This will show detailed breakdown of both **overall and token-wise accuracies** for training-time convergence line and eval-time metric points over time.
+> python visualize_pair_accuracy.py "out/RUN_A|out/RUN_B"
+This will show side-by-side comparison of **overall accuracies** for training-time convergence line and eval-time metric points over time.
+
+The argument is "|" separated output directory/directories (parent dir. of materialized_config.yaml). See commands.txt for preset usages.
+
 (If using windows python venv, run these first:)
 > Set-ExecutionPolicy Unrestricted -Scope Process
 > .\venv\Scripts\activate.ps1

@@ -231,11 +231,18 @@ class Inference:
 
         for case in test_cases:
             if isinstance(self.model, BST):
-                fwd_emb, bwd_emb = self.model.encoder(case)
-                # Forward next-token inference: full forward embedding with empty backward embedding
-                bwd_ctx = bwd_emb[:, -1:, :].expand_as(fwd_emb)
-                logits = self.model.text_head(fwd_emb, bwd_ctx)[:, 0, :]
-                results.append( logits.float().squeeze() )
+                eos_tensor = torch.full(
+                    (case.size(0), 1),
+                    self.model.config.eos_token_id,
+                    device=case.device,
+                    dtype=case.dtype,
+                )
+                case_with_eos = torch.cat([case, eos_tensor], dim=1)
+                fwd_emb, bwd_emb = self.model.encoder(case_with_eos)
+                fwd_ctx = fwd_emb[:, :-1, :]
+                bwd_ctx = bwd_emb[:, -1:, :].expand_as(fwd_ctx)
+                logits = self.model.text_head(fwd_ctx, bwd_ctx)[:, 0, :]
+                results.append(logits.float().squeeze(0))
 
             elif isinstance(self.model, (GPT, NormalizedModel)):
                 out = self.model.model(case)
@@ -1174,6 +1181,56 @@ class Inference:
         return generation
 
 
+# Keep this - naive cmd arg fault takes long to debug
+def warn_if_evaluation_data_mismatch(config, checkpoint_path: str) -> None:
+    checkpoint_config_path = os.path.join(
+        os.path.dirname(os.path.abspath(checkpoint_path)), "materialized_config.yaml"
+    )
+    if not os.path.isfile(checkpoint_config_path):
+        return
+
+    checkpoint_config = OmegaConf.load(checkpoint_config_path)
+    checkpoint_data = checkpoint_config.get("data", {})
+    evaluation_data = config.get("data", {})
+    checkpoint_dataset = checkpoint_data.get("dataset")
+    evaluation_dataset = evaluation_data.get("dataset")
+    differences = []
+
+    if checkpoint_dataset != evaluation_dataset:
+        differences.append(
+            f"dataset: checkpoint={checkpoint_dataset!r}, "
+            f"evaluation={evaluation_dataset!r}"
+        )
+    elif checkpoint_dataset == "stargraph":
+        checkpoint_path_value = checkpoint_data.get("stargraph_data_path")
+        evaluation_path_value = evaluation_data.get("stargraph_data_path")
+        if checkpoint_path_value and evaluation_path_value:
+            checkpoint_path_value = os.path.normcase(
+                os.path.abspath(checkpoint_path_value)
+            )
+            evaluation_path_value = os.path.normcase(
+                os.path.abspath(evaluation_path_value)
+            )
+            if checkpoint_path_value != evaluation_path_value:
+                differences.append(
+                    "data.stargraph_data_path: "
+                    f"checkpoint={checkpoint_data.get('stargraph_data_path')!r}, "
+                    f"evaluation={evaluation_data.get('stargraph_data_path')!r}"
+                )
+
+    if differences:
+        print(
+            ""
+            "[WARNING]: Evaluation data differs from the checkpoint run config:\n  "
+            + "\n  ".join(differences)
+            + "\nThe checkpoint weights are loaded normally, but these results are "
+            "not directly comparable to that run's validation metrics. To reproduce "
+            "the run's data and split, pass "
+            f"{checkpoint_config_path!r} as --config."
+            ""
+        )
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Load a model checkpoint")
     parser.add_argument(
@@ -1241,6 +1298,7 @@ if __name__ == "__main__":
     overrides = OmegaConf.load(args.config)
     cli = OmegaConf.from_dotlist(conf_cli)
     config = OmegaConf.merge(default, overrides, cli)
+    warn_if_evaluation_data_mismatch(config, args.checkpoint_path)
 
     # Initialize fabric
     fabric = L.Fabric()
@@ -1288,7 +1346,7 @@ if __name__ == "__main__":
         initialize_optimizer=False,
         checkpoint_path=checkpoint_path,
     )
-
+    
     # Create inference object
     inference = Inference(
         fabric,

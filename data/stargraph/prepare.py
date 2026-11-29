@@ -82,7 +82,13 @@ def general_tree_graph_maker(
                     random.shuffle(edgeList)
                 success = True
                 break
-            
+    # To align with the stargraph (sampled from maxNodes)
+    nodes = list(range( max(maxNodes, total_nodes) ))
+    random.shuffle(nodes)
+    edgeList = [(nodes[a], nodes[b]) for (a,b) in edgeList]
+    path = [nodes[a] for a in path]
+    source, goal = nodes[source], nodes[goal]
+
     return edgeList, path, source, goal
                 
 # if its a sink graph, just reverse the path
