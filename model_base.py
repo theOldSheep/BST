@@ -216,12 +216,49 @@ class FusedCrossEntropyLoss:
             ignore_index=-100,
             reduction="mean",
         )
+        self._fused_loss_fn_none = LigerFusedLinearCrossEntropyLoss(
+            ignore_index=-100,
+            reduction="none",
+        )
+
+    @staticmethod
+    def _apply_item_weights(
+        per_token_loss: torch.Tensor,
+        targets_flat: torch.Tensor,
+        item_weight_flat: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        if item_weight_flat is None:
+            valid = targets_flat != -100
+            if not valid.any():
+                return per_token_loss.sum() * 0.0
+            return per_token_loss[valid].mean()
+
+        assert item_weight_flat.shape == targets_flat.shape, (
+            f"item_weight shape {item_weight_flat.shape} does not match "
+            f"targets shape {targets_flat.shape}"
+        )
+        valid = targets_flat != -100
+        weights = item_weight_flat.to(
+            device=per_token_loss.device, dtype=torch.float32
+        ).masked_fill(~valid, 0.0)
+
+        weight_sum = weights.sum()
+        if weight_sum <= 0:
+            if not valid.any():
+                return per_token_loss.sum() * 0.0
+            return per_token_loss[valid].mean()
+
+        # Normalize over valid items so mean weight on valid tokens is 1.0
+        num_valid = valid.sum().to(dtype=torch.float32)
+        normalized_weights = weights * (num_valid / weight_sum)
+        return (per_token_loss.float() * normalized_weights).sum() / num_valid.clamp(min=1.0)
 
     def cross_entropy_loss(
         self,
         input: torch.Tensor,
         last_layer: nn.Linear,
         targets: torch.Tensor,
+        item_weight: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """
         Compute result of passing input through last_layer
@@ -237,11 +274,17 @@ class FusedCrossEntropyLoss:
             0
         ), f"Flattened input and target shapes do not match: {input_flat.shape} vs {targets_flat.shape}"
 
+        item_weight_flat = (
+            item_weight.reshape(-1) if item_weight is not None else None
+        )
+
         if self.config.use_fused:
-            return self._fused_cross_entropy_loss(input_flat, last_layer, targets_flat)
+            return self._fused_cross_entropy_loss(
+                input_flat, last_layer, targets_flat, item_weight_flat=item_weight_flat
+            )
         else:
             return self._standard_cross_entropy_loss(
-                input_flat, last_layer, targets_flat
+                input_flat, last_layer, targets_flat, item_weight_flat=item_weight_flat
             )
 
     # Fused kernel causes problems with torch.compile
@@ -251,6 +294,7 @@ class FusedCrossEntropyLoss:
         input_flat: torch.Tensor,
         last_layer: nn.Linear,
         targets_flat: torch.Tensor,
+        item_weight_flat: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         # Make sure tensors are contiguous
         input_flat = input_flat.contiguous()
@@ -263,16 +307,29 @@ class FusedCrossEntropyLoss:
             if last_layer.bias is not None
             else None
         )
-        return self._fused_loss_fn(weight, input_flat, targets_flat, bias=bias)
+        if item_weight_flat is None:
+            return self._fused_loss_fn(weight, input_flat, targets_flat, bias=bias)
+
+        per_token_loss = self._fused_loss_fn_none(
+            weight, input_flat, targets_flat, bias=bias
+        )
+        return self._apply_item_weights(per_token_loss, targets_flat, item_weight_flat)
 
     def _standard_cross_entropy_loss(
         self,
         input_flat: torch.Tensor,
         last_layer: nn.Linear,
         targets_flat: torch.Tensor,
+        item_weight_flat: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         logits = last_layer(input_flat)
-        return F.cross_entropy(logits, targets_flat)
+        if item_weight_flat is None:
+            return F.cross_entropy(logits, targets_flat)
+
+        per_token_loss = F.cross_entropy(
+            logits, targets_flat, ignore_index=-100, reduction="none"
+        )
+        return self._apply_item_weights(per_token_loss, targets_flat, item_weight_flat)
 
 
 class RotaryPositionEmbedding:

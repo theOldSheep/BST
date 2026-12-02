@@ -24,7 +24,7 @@ import lightning as L
 from dataclasses import dataclass
 from lightning.fabric import is_wrapped
 from torch.distributed.fsdp import FSDPModule
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from model_base import (
     ModelBase,
@@ -35,10 +35,11 @@ from model_base import (
     MaskedIndexINorm,
 )
 
-REFLECTION_FLAT_PROB = 0.5
-REFLECTION_FLAG_LOSS_MULTI = 1.0
-REFLECTION_INFERENCE_LOSS_MULTI = 1.0
-
+MASK_VARIANTS_PER_SEQ = 3
+MASK_RECOVERY_LOSS_MULTI = 0.0
+MASK_INFERENCE_LOSS_MULTI = 3.0
+MASK_INFERENCE_PER_PRED_WEIGHT_BASE = 10.01
+SHARE_HEAD_FOR_MASK = False
 
 @dataclass
 class NormalizedTransformerConfig:
@@ -83,6 +84,7 @@ class MLP(nn.Module):
         x = self.down(x)
         x = self.dropout(x)
         return x
+
 
 class LambdaAttention(nn.Module):
     """Highly optimized Attention with decomposed U and V operation matrices and intent-feature casting."""
@@ -137,6 +139,7 @@ class LambdaAttention(nn.Module):
             self.op_v = nn.Parameter(
                 torch.empty(n_head * n_model_split_v, self.head_dim, dtype=dtype)
             )
+            self.lambda_gate = nn.Linear(n_embd, n_embd, bias=bias, dtype=dtype)
         self.norm_variance = nn.Parameter(
             torch.ones(n_head, dtype=dtype)
         )
@@ -150,26 +153,6 @@ class LambdaAttention(nn.Module):
         if not self.use_vanilla_attn:
             nn.init.normal_(self.op_u, mean=0.0, std=1.0 / self.sqrt_head_dim)
             nn.init.normal_(self.op_v, mean=0.0, std=1.0 / self.sqrt_head_dim)
-
-    def orthogonal_regularization_loss(self) -> torch.Tensor:
-        loss = self.fixed_features.new_zeros(())
-        if not self.use_vanilla_attn:
-            u = self.op_u.reshape(
-                self.n_head, self.head_dim, self.n_model_split_u
-            ).float()
-            identity_u = torch.eye(
-                self.n_model_split_u, device=u.device, dtype=u.dtype
-            )
-            loss = loss + (u.transpose(-1, -2) @ u - identity_u).square().mean()
-            
-            v = self.op_v.reshape(
-                self.n_head, self.n_model_split_v, self.head_dim
-            ).float()
-            identity_v = torch.eye(
-                self.n_model_split_v, device=v.device, dtype=v.dtype
-            )
-            loss = loss + (v @ v.transpose(-1, -2) - identity_v).square().mean()
-        return loss
 
     def forward(
         self,
@@ -267,57 +250,75 @@ class LambdaAttention(nn.Module):
             
         # "Value" formulation
         # Since we have U >= V, muliplying U first is more efficient than multiplying V first.
+        # features = self.feature_proj(x).view(
+        #     batch_size, seq_len, self.n_head, self.head_dim
+        # ).transpose(1, 2)
+        # reshaped_e = x.reshape(
+        #     batch_size, seq_len, self.n_model_split_u, self.n_model_split_v
+        # )
+        # reshaped_u = self.op_u.reshape(
+        #     self.n_head, self.head_dim, self.n_model_split_u
+        # )
+        # reshaped_v = self.op_v.reshape(
+        #     self.n_head, self.n_model_split_v, self.head_dim
+        # )
+        # ue = torch.einsum("hiu,bkuv->bkhiv", reshaped_u, reshaped_e)
+        # operations = torch.einsum("bkhiv,hvj->bkhij", ue, reshaped_v)
+        # # batch, head, seq, head_dim, head_dim
+        # # Each position is sum of head_dim components - variance scale back
+        # operations = operations.permute(0, 2, 1, 3, 4).contiguous()
+        # if mask.ndim != 2 or mask.shape != (seq_len, seq_len):
+        #     raise ValueError(
+        #         f"Expected attention mask shape {(seq_len, seq_len)}, "
+        #         f"got {tuple(mask.shape)}"
+        #     )
+        # # calculated[bhij_] = matmul(operation_i, feature_j)
+        # # operation: bh[i/j]_ _, feature: bh[i/j]_
+        # calculated = torch.einsum('bhimn,bhjm->bhijn', operations, features)
+        # # print(operations.shape)
+        # # print(features.shape)
+        # # print(calculated.shape)
+
+        # # Compute attention fit scores
+        # scores_fwd = torch.einsum('bhim,bhjm->bhij', intent_operand, characteristic_operand)
+        # scores_back = torch.einsum('bhim,bhjm->bhij', intent_operator, characteristic_operator)
+        # # scores_raw = torch.einsum('bhim,bhjm->bhij', intent, features)
+        # # Mask out the not-allowed attention positions and i-i double counting
+        # mask_fwd = mask.clone()
+        # mask_back = mask.clone()
+        # mask_fwd.fill_diagonal_(False)
+        # scores = torch.concat( (scores_fwd, scores_back), dim=-1 ) / self.sqrt_head_dim
+        # mask_total = torch.concat( (mask_fwd, mask_back), dim=-1 )
+        # scores = scores.masked_fill(~mask_total[None, None, :, :], float('-inf'))
+        # # print(f"score_fwd: \n{scores_fwd}")
+        # # print(f"score_b: \n{scores_back}")
+        # # print(f"score: \n{scores}")
+
+        # # Softmax into attn scores
+        # attn_weights = F.softmax(scores, dim=-1)
+        # # Revisit fwd & back to yield the attention result; batch, head, idx, head_dim
+        # attn =  torch.einsum('bhij,bhijm->bhim', attn_weights[:,:,:,:seq_len], calculated) + \
+        #         torch.einsum('bhij,bhjim->bhim', attn_weights[:,:,:,seq_len:], calculated)
+        # # print(f"attn_w: \n{attn_weights}")
+        # # print(f"attn: \n{attn}")
+
         features = self.feature_proj(x).view(
             batch_size, seq_len, self.n_head, self.head_dim
         ).transpose(1, 2)
-        reshaped_e = x.reshape(
-            batch_size, seq_len, self.n_model_split_u, self.n_model_split_v
-        )
-        reshaped_u = self.op_u.reshape(
-            self.n_head, self.head_dim, self.n_model_split_u
-        )
-        reshaped_v = self.op_v.reshape(
-            self.n_head, self.n_model_split_v, self.head_dim
-        )
-        ue = torch.einsum("hiu,bkuv->bkhiv", reshaped_u, reshaped_e)
-        operations = torch.einsum("bkhiv,hvj->bkhij", ue, reshaped_v)
-        # batch, head, seq, head_dim, head_dim
-        # Each position is sum of head_dim components - variance scale back
-        operations = operations.permute(0, 2, 1, 3, 4).contiguous()
-        if mask.ndim != 2 or mask.shape != (seq_len, seq_len):
-            raise ValueError(
-                f"Expected attention mask shape {(seq_len, seq_len)}, "
-                f"got {tuple(mask.shape)}"
-            )
-        # calculated[bhij_] = matmul(operation_i, feature_j)
-        # operation: bh[i/j]_ _, feature: bh[i/j]_
-        calculated = torch.einsum('bhimn,bhjm->bhijn', operations, features)
-        # print(operations.shape)
-        # print(features.shape)
-        # print(calculated.shape)
-
+        lambda_gate = self.lambda_gate(x).view(
+            batch_size, seq_len, self.n_head, self.head_dim
+        ).transpose(1, 2)
         # Compute attention fit scores
-        scores_fwd = torch.einsum('bhim,bhjm->bhij', intent_operand, characteristic_operand)
-        scores_back = torch.einsum('bhim,bhjm->bhij', intent_operator, characteristic_operator)
+        scores = torch.einsum('bhim,bhjm->bhij', intent_operand, characteristic_operand)
         # scores_raw = torch.einsum('bhim,bhjm->bhij', intent, features)
         # Mask out the not-allowed attention positions and i-i double counting
-        mask_fwd = mask.clone()
-        mask_back = mask.clone()
-        mask_fwd.fill_diagonal_(False)
-        scores = torch.concat( (scores_fwd, scores_back), dim=-1 ) / self.sqrt_head_dim
-        mask_total = torch.concat( (mask_fwd, mask_back), dim=-1 )
-        scores = scores.masked_fill(~mask_total[None, None, :, :], float('-inf'))
-        # print(f"score_fwd: \n{scores_fwd}")
-        # print(f"score_b: \n{scores_back}")
-        # print(f"score: \n{scores}")
+        scores = scores.masked_fill(~mask[None, None, :, :], float('-inf')) / self.sqrt_head_dim
 
         # Softmax into attn scores
         attn_weights = F.softmax(scores, dim=-1)
         # Revisit fwd & back to yield the attention result; batch, head, idx, head_dim
-        attn =  torch.einsum('bhij,bhijm->bhim', attn_weights[:,:,:,:seq_len], calculated) + \
-                torch.einsum('bhij,bhjim->bhim', attn_weights[:,:,:,seq_len:], calculated)
-        # print(f"attn_w: \n{attn_weights}")
-        # print(f"attn: \n{attn}")
+        attn = torch.einsum('bhij,bhjm->bhim', attn_weights, F.silu(features))
+        attn *= lambda_gate
 
         output = attn.transpose(1, 2).reshape(
             batch_size, seq_len, self.n_embd)
@@ -410,7 +411,7 @@ class NormalizedTransformer(FusedCrossEntropyLoss, nn.Module):
 
         self.config = config
         self.token_embedding = nn.Embedding(
-            config.vocab_size, config.n_embd, dtype=config.dtype
+            config.vocab_size + 1, config.n_embd, dtype=config.dtype
         )
         self.feature_rotary_embedding = RotaryPositionEmbedding(
             max_seq_len=config.block_size + config.n_fixed_embeddings,
@@ -463,9 +464,15 @@ class NormalizedTransformer(FusedCrossEntropyLoss, nn.Module):
         self.lm_head = nn.Linear(
             config.n_embd, config.vocab_size, bias=False, dtype=config.dtype
         )
-        self.has_error_head = nn.Linear(
-            config.n_embd, 2, bias=False, dtype=config.dtype
+        self.mask_recovery_head = nn.Linear(
+            config.n_embd, config.vocab_size + 1, bias=False, dtype=config.dtype
         )
+        if SHARE_HEAD_FOR_MASK:
+            self.masked_pred_head = self.lm_head
+        else:
+            self.masked_pred_head = nn.Linear(
+                config.n_embd, config.vocab_size, bias=False, dtype=config.dtype
+            )
 
         self.apply(self._init_weights)
 
@@ -483,13 +490,6 @@ class NormalizedTransformer(FusedCrossEntropyLoss, nn.Module):
         if non_embedding:
             n_params -= self.token_embedding.weight.numel()
         return n_params
-
-    def orthogonal_regularization_loss(self) -> torch.Tensor:
-        loss = self.lm_head.weight.new_zeros(())
-        for module in self.modules():
-            if isinstance(module, LambdaAttention):
-                loss = loss + module.orthogonal_regularization_loss()
-        return loss
 
     def _feature_selection_mask(
         self, seq_len: int, device: torch.device
@@ -563,128 +563,138 @@ class NormalizedTransformer(FusedCrossEntropyLoss, nn.Module):
         return_accuracy: bool = False,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         batch_size, seq_len = batch.shape
-        # The "regular" forward pass
-        x = self._forward_blocks_before_head(batch)
         # For inference, just return
         if targets is None:
+            # The "regular" forward pass
+            x = self._forward_blocks_before_head(batch)
             return self.lm_head(x)
-        # Forward - CE loss for token ID
-        loss = self.cross_entropy_loss(x, self.lm_head, targets)
-        if self.config.orthogonal_regularization_factor > 0:
-            loss = loss + (
-                self.config.orthogonal_regularization_factor
-                * self.orthogonal_regularization_loss()
-            )
-        # Forward - CE loss for has_error verdict (all "None" = 0)
+        
+        # The "with loss" forward pass for training
+        # Construction of original + masked_variants
         valid_mask = targets != -100
-        has_fault_targets = torch.where(valid_mask, 0, -100)
-        loss = loss + self.cross_entropy_loss(
-            x, self.has_error_head, has_fault_targets
+        positional_sample_weight = torch.ones(
+            (batch_size * MASK_VARIANTS_PER_SEQ, seq_len),
+            dtype=float,
+            device=batch.device
         )
+        # Not to mask the last token which will always predict the boring EOS
+        positional_sample_weight[:, -1] = 0.0
+        # For each batch item and variant, randomly sample a swapping index
+        # (Batch * variant_index, 1) -> sampled replacement sequence pos index
+        masked_seq_indexes = torch.multinomial(
+            positional_sample_weight.float(),
+            num_samples=1, 
+            replacement=MASK_VARIANTS_PER_SEQ >= seq_len - 1
+        )
+        batch_indices = torch.arange(batch_size * MASK_VARIANTS_PER_SEQ, device=batch.device)
+        repeated_batch = batch.repeat(MASK_VARIANTS_PER_SEQ, 1)
+        masked_batch = repeated_batch.clone()
+        masked_batch[batch_indices, masked_seq_indexes.squeeze()] = self.config.vocab_size
+        batch_aug = torch.concat( (batch, masked_batch) )
+        # Forward call
+        x_aug: torch.Tensor = self._forward_blocks_before_head(batch_aug)
+        x_original, x_masked = x_aug[:batch_size, :, :], x_aug[batch_size:, :, :]
 
-        # Don't accidentally calc the grad when preparing the reflection batch
-        batch_reflection = None
+        # Gather accuracy metrics and compute the masked loss factors
         with torch.no_grad():
-            logits = self.lm_head(x)  # (Batch, Seq_len, Vocab_size)
-            probs = torch.softmax(logits, dim=-1)
-            accuracy = logits.argmax(dim=-1) == targets
-            accuracy.masked_fill_(~valid_mask, False)
-
-            # Prevent neg mask crash gather
-            safe_targets = targets.clamp(min=0)
-            target_probs = torch.gather(
-                probs, dim=-1, index=safe_targets.unsqueeze(-1)
-            ).squeeze(-1)
-
-            # (Batch, Seq_len) -> 1 - P(target[b,s])
-            positional_sample_weight = (1.0 - target_probs)
-            # Flat rate = FLAT_PROB / n_unmasked, i.e. FLAT_PROB of epsilon-exploration
-            num_valid = valid_mask.sum(dim=-1, keepdim=True).clamp(min=1)
-            pos_sample_eps = REFLECTION_FLAT_PROB / num_valid
-            positional_sample_weight = positional_sample_weight + pos_sample_eps
-            positional_sample_weight = positional_sample_weight.masked_fill(
-                ~valid_mask, 0.0
+            # Targets for the recovery & next pred
+            seq_positions = torch.arange(seq_len, device=batch.device)
+            after_fault_mask = seq_positions >= masked_seq_indexes
+            swapped_original_tokens = torch.gather(
+                repeated_batch, dim=1, index=masked_seq_indexes)  # (B * n_variants, 1)
+            mask_recovery_tgts = torch.where(
+                after_fault_mask, 
+                swapped_original_tokens, 
+                self.config.vocab_size
             )
-            # Also fill the EOS position (last token) in each sequence as 0
-            positional_sample_weight[:, -1] = 0.0
-            # For each batch item, randomly sample a swapping index
-            # (Batch, 1) -> sampled replacement sequence pos index
-            mispred_seq_indexes = torch.multinomial(
-                positional_sample_weight.float(), num_samples=1
-            )
-            # For the selected misprediction index, generate misprediction tokens' probability
-            # (Batch, 1, vocab_ID) -> P(target[b,swap_idx[b],token]) | token != target
-            idx_expanded = mispred_seq_indexes.unsqueeze(-1).expand(-1, 1, probs.size(-1))
-            sampled_probs = torch.gather(probs, dim=1, index=idx_expanded).squeeze(1)
-            # Add flat rate = FLAT_PROB / n_vocab, i.e. FLAT_PROB of epsilon-exploration
-            sampled_probs = sampled_probs + REFLECTION_FLAT_PROB / self.config.vocab_size
-            # The correct token is already covered in forward pass 1, don't bother sampling them
-            swapped_targets = torch.gather(safe_targets, dim=1, index=mispred_seq_indexes)  # (B, 1)
-            sampled_probs.scatter_(dim=-1, index=swapped_targets, value=0.0)
+            masked_pred_targets = targets.repeat(MASK_VARIANTS_PER_SEQ, 1)
 
-            # (Batch, 1, 1) -> sampled replacement token vocab ID
-            swap_vocab_id = torch.multinomial(
-                sampled_probs.float(), num_samples=1
-            )
-            
-            batch_reflection = batch.clone()
-            batch_indices = torch.arange(batch_size, device=batch.device)
-            batch_reflection[batch_indices, mispred_seq_indexes.squeeze(-1) + 1] = swap_vocab_id.squeeze(-1)
-            
+            # Next prediction relative weights
             seq_positions = torch.arange(seq_len, device=batch.device).unsqueeze(0)
-            fault_mask = seq_positions == mispred_seq_indexes + 1
-            has_fault_targets_2 = torch.where(
-                valid_mask, torch.where(fault_mask, 1, 0), -100
-            )
-            # For reflection, only have grad on exactly the mis-prediction's next token pred
-            reflection_targets = torch.where(
-                fault_mask, targets, -100
-            )
-            reflection_targets = targets
+            original_pred_logits = self.lm_head(x_original)  # (Batch, Seq_len, Vocab_size)
+            mask_pred_logits = self.masked_pred_head(x_masked) # (Batch * n_variants, Seq_len, Vocab_size)
+            original_pred_probs = torch.softmax(original_pred_logits, dim=-1)
+            mask_pred_prob = torch.softmax(mask_pred_logits, dim=-1)
+            accuracy = original_pred_logits.argmax(dim=-1) == targets
+            accuracy.masked_fill_(~valid_mask, False) # This returned for monitoring
+            safe_targets = targets.clamp(min=0) # Prevent neg mask crash gather
+            original_target_probs = torch.gather(
+                original_pred_probs, dim=-1, index=safe_targets.unsqueeze(-1)
+            ).squeeze(-1).repeat(MASK_VARIANTS_PER_SEQ, 1) # (B * n_variants, T)
+            masked_target_prob = torch.gather(
+                mask_pred_prob, 
+                dim=-1, 
+                index=safe_targets.repeat(MASK_VARIANTS_PER_SEQ, 1).unsqueeze(-1)
+            ).squeeze(-1) # (B * n_variants, T)
 
-        # Training on the misprediction-corrupted sequence
-        if batch_reflection is not None:
-            x_reflection = self._forward_blocks_before_head(batch_reflection)
-            loss = loss + (
-                REFLECTION_FLAG_LOSS_MULTI * 
-                self.cross_entropy_loss(
-                    x_reflection, self.has_error_head, has_fault_targets_2
-                )
+            masked_pred_prob_diff = (original_target_probs - masked_target_prob).float()
+            masked_pred_prob_wrong = (1 - masked_target_prob).float()
+            masked_pred_item_weight = (
+                masked_pred_prob_diff.clamp(min=0) + 
+                masked_pred_prob_wrong.clamp(min=0)
+            ).clamp(min=MASK_INFERENCE_PER_PRED_WEIGHT_BASE)
+            weight_sum = masked_pred_item_weight.sum()
+            masked_pred_item_weight = masked_pred_item_weight / weight_sum
+        
+        # Raw batch - CE loss for token ID
+        loss = self.cross_entropy_loss(x_original, self.lm_head, targets)
+        loss_norm = 1
+        # Raw batch - CE loss for has_error verdict
+        nomask_mask_recovery_tgts = torch.where(valid_mask, self.config.vocab_size, -100)
+        loss = loss + (
+            MASK_RECOVERY_LOSS_MULTI * self.cross_entropy_loss(
+                x_original, self.mask_recovery_head, nomask_mask_recovery_tgts
             )
-            loss = loss + (
-                REFLECTION_INFERENCE_LOSS_MULTI * 
-                self.cross_entropy_loss(
-                    x_reflection, 
-                    self.lm_head, 
-                    reflection_targets,
-                    
-                )
+        )
+        loss_norm += MASK_RECOVERY_LOSS_MULTI
+        # Masked batch - CE loss for mask recovery
+        loss = loss + (
+            MASK_RECOVERY_LOSS_MULTI * 
+            self.cross_entropy_loss(
+                x_masked, self.mask_recovery_head, mask_recovery_tgts
             )
-            import random
-            if random.randint(0, 50) == 1:
-                refl_flg = self.has_error_head(x_reflection)
-                refl_prob = torch.softmax(refl_flg, dim=-1)
-                refl_flg_target_prob = torch.gather(
-                    refl_prob, dim=-1, index=has_fault_targets_2.clamp(min=0).unsqueeze(-1)
-                ).squeeze(-1)
-                refl_logits = self.lm_head(x_reflection)
-                refl_vocab_prob = torch.softmax(refl_logits, dim=-1)
-                refl_vocab_target_prob = torch.gather(
-                    refl_vocab_prob, dim=-1, index=safe_targets.unsqueeze(-1)
-                ).squeeze(-1)
-                print("batch", batch.shape, batch[0])
-                print("tgt", targets.shape, targets[0])
-                # print("probs", probs.shape, probs[0])
-                # print("logits", logits.shape, logits[0])
-                print("positional sample weight", positional_sample_weight.shape, positional_sample_weight[0])
-                print("positional sampled indexes", mispred_seq_indexes.shape, mispred_seq_indexes[0])
-                print("vocab sample probs", sampled_probs.shape, sampled_probs[0])
-                print("vocab sampled ID", swap_vocab_id.shape, swap_vocab_id[0])
-                print("replaced batch", batch_reflection.shape, batch_reflection[0])
-                print("replaced tgt", reflection_targets.shape, reflection_targets[0])
-                print("replaced fault target", has_fault_targets_2.shape, has_fault_targets_2[0])
-                print("replaced fault target prob", refl_prob.shape, refl_flg_target_prob[0])
-                print("replaced vocab true target prob", refl_vocab_target_prob.shape, refl_vocab_target_prob[0])
+        )
+        loss_norm += MASK_RECOVERY_LOSS_MULTI
+        # Masked batch - CE loss for masked prediction
+        loss = loss + (
+            MASK_INFERENCE_LOSS_MULTI * 
+            self.cross_entropy_loss(
+                x_masked, 
+                self.masked_pred_head, 
+                masked_pred_targets,
+                item_weight=masked_pred_item_weight,
+            )
+        )
+        loss_norm += MASK_INFERENCE_LOSS_MULTI
+
+        # Loss norm
+        loss = loss / loss_norm
+
+        import random
+        if random.randint(0, 50) == 1:
+            recovery_logit = self.mask_recovery_head(x_masked)
+            recovery_prob = torch.softmax(recovery_logit, dim=-1)
+            recovery_target_prob = torch.gather(
+                recovery_prob, dim=-1, index=mask_recovery_tgts.clamp(min=0).unsqueeze(-1)
+            ).squeeze(-1)
+            mask_pred_logits = self.masked_pred_head(x_masked)
+            mask_pred_prob = torch.softmax(mask_pred_logits, dim=-1)
+            mask_pred_target_prob = torch.gather(
+                mask_pred_prob, dim=-1, index=safe_targets.unsqueeze(-1)
+            ).squeeze(-1)
+            print("batch", batch.shape, batch[0])
+            print("tgt", targets.shape, targets[0])
+            # print("probs", probs.shape, probs[0])
+            # print("logits", logits.shape, logits[0])
+            print("masked sub-batch", masked_batch.shape, masked_batch[0])
+            # print("replaced tgt", masked_pred_targets.shape, masked_pred_targets[0])
+            print("replaced mask recovery target", mask_recovery_tgts.shape, mask_recovery_tgts[0])
+            print("replaced mask recovery prob", recovery_target_prob.shape, recovery_target_prob[0])
+            print("replaced pred prob diff", masked_pred_prob_diff[0])
+            print("replaced pred prob wrong", masked_pred_prob_wrong[0])
+            print("replaced pred wt", masked_pred_item_weight[0])
+            print("replaced masked pred weight", masked_pred_item_weight[0])
+            print("replaced masked pred prob", mask_pred_target_prob.shape, mask_pred_target_prob[0])
 
         if return_accuracy:
             return loss, accuracy

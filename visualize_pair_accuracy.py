@@ -276,7 +276,7 @@ def visualize_multiple(data_list, titles):
     ax.set_ylabel("Accuracy")
     ax.set_ylim(0, 1)
     ax.grid(True, alpha=0.3)
-    ax.legend(bbox_to_anchor=(1.02, 1), loc="upper left")
+    ax.legend(bbox_to_anchor=(0, -0.1), loc="upper left")
     plt.show()
 
 
