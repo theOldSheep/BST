@@ -1,11 +1,9 @@
 """
-Transformer with softmax-logit normalization.
-Model family: GPT / lambda attention;
+Transformer with sampling augmentation (sticky batch) and gradient augmentation (masking).
+Model family: GPT;
 Feature selection layers configurable (with attention window mask).
 Recurrent inference layers configurable.
 
-For Lambda attention family, can customize hyperparams such as
-    U/V split, Ignored U/V, and non-orthonormal penalty term in loss fn.
 
 References:
 1) the official GPT-2 TensorFlow implementation released by OpenAI:
@@ -32,17 +30,10 @@ from model_base import (
     LayerNorm,
     RotaryPositionEmbedding,
     SwiGLU,
-    MaskedIndexINorm,
 )
 
-MASK_VARIANTS_PER_SEQ = 3
-MASK_RECOVERY_LOSS_MULTI = 0.0
-MASK_INFERENCE_LOSS_MULTI = 3.0
-MASK_INFERENCE_PER_PRED_WEIGHT_BASE = 10.01
-SHARE_HEAD_FOR_MASK = False
-
 @dataclass
-class NormalizedTransformerConfig:
+class SampGradAugGPTConfig:
     block_size: int = 1024
     vocab_size: int = 50304
     n_layer: int = 12
@@ -53,19 +44,22 @@ class NormalizedTransformerConfig:
     bias: bool = False
     context_length: int = 0
     use_fused: bool = False
-    feature_selection_layers: int = 4
+    feature_selection_layers: int = 1
     feature_selection_heads: int = 4
     feature_selection_backward_distance: int = 7
+    last_inference_layer: int = 7
     rope_enabled_for_inference: bool = True
     recurrent_inference: bool = False
-    use_vanilla_attn: bool = True
     n_fixed_embeddings: int = 16
-    n_model_split_u: int = 64
-    n_model_split_v: int = 4
-    orthogonal_regularization_factor: float = 0.0
+    recurrent_fixed_features: bool = True
+    mask_variants_per_sequence: int = 1
+    masked_inference_loss_flex_factor: float = 1.0
+    masked_inference_loss_flat_factor: float = 0.05
+    sticky_batch_round_robin_versions: int = 16
+    sticky_batch_size_batch_ratio: float = 0.25
 
 class MLP(nn.Module):
-    def __init__(self, config: NormalizedTransformerConfig):
+    def __init__(self, config: SampGradAugGPTConfig):
         super().__init__()
         hidden_dim = 8 * config.n_embd / 3
         hidden_dim = 128 * round(hidden_dim / 128)
@@ -86,7 +80,7 @@ class MLP(nn.Module):
         return x
 
 
-class LambdaAttention(nn.Module):
+class Attention(nn.Module):
     """Highly optimized Attention with decomposed U and V operation matrices and intent-feature casting."""
 
     def __init__(
@@ -95,10 +89,8 @@ class LambdaAttention(nn.Module):
         n_head: int,
         dropout: float,
         bias: bool,
-        use_vanilla_attn: bool,
         n_fixed_embeddings: int,
-        n_model_split_u: int,
-        n_model_split_v: int,
+        provided_fixed_embeddings: bool,
         dtype: torch.dtype,
     ):
         super().__init__()
@@ -111,67 +103,51 @@ class LambdaAttention(nn.Module):
         self.sqrt_two_head_dim = math.sqrt(2 * self.head_dim)
         self.n_embd = n_embd
         self.n_fixed_embeddings = n_fixed_embeddings
-        self.n_model_split_u = n_model_split_u
-        self.n_model_split_v = n_model_split_v
         self.dtype = dtype
-        self.use_vanilla_attn = use_vanilla_attn
 
-        self.fixed_features = nn.Parameter(
-            torch.empty(1, n_fixed_embeddings, n_embd, dtype=dtype)
-        )
+        if not provided_fixed_embeddings:
+            self.fixed_features = nn.Parameter(
+                torch.empty(1, n_fixed_embeddings, n_embd, dtype=dtype)
+            )
+        else:
+            self.fixed_features = None
 
         # self.intent = nn.Linear(n_embd, n_embd, bias=bias, dtype=dtype)
         self.value_proj = None
-        if self.use_vanilla_attn:
-            self.query_proj = nn.Linear(n_embd, n_embd, bias=bias, dtype=dtype)
-            self.key_proj = nn.Linear(n_embd, n_embd, bias=bias, dtype=dtype)
-            self.value_proj = nn.Linear(n_embd, n_embd, bias=bias, dtype=dtype)
-        else:
-            self.intent_operator = nn.Linear(n_embd, n_embd, bias=bias, dtype=dtype)
-            self.intent_operand = nn.Linear(n_embd, n_embd, bias=bias, dtype=dtype)
-            self.characteristic_operator = nn.Linear(n_embd, n_embd, bias=bias, dtype=dtype)
-            self.characteristic_operand = nn.Linear(n_embd, n_embd, bias=bias, dtype=dtype)
-            self.feature_proj = nn.Linear(n_embd, n_embd, bias=bias, dtype=dtype)
-            # Need to declare them as 2D to allow Muon to pick them up as params
-            self.op_u = nn.Parameter(
-                torch.empty(n_head * self.head_dim, n_model_split_u, dtype=dtype)
-            )
-            self.op_v = nn.Parameter(
-                torch.empty(n_head * n_model_split_v, self.head_dim, dtype=dtype)
-            )
-            self.lambda_gate = nn.Linear(n_embd, n_embd, bias=bias, dtype=dtype)
-        self.norm_variance = nn.Parameter(
-            torch.ones(n_head, dtype=dtype)
-        )
+        self.query_proj = nn.Linear(n_embd, n_embd, bias=bias, dtype=dtype)
+        self.key_proj = nn.Linear(n_embd, n_embd, bias=bias, dtype=dtype)
+        self.value_proj = nn.Linear(n_embd, n_embd, bias=bias, dtype=dtype)
+
         self.dropout = dropout
         self.resid_dropout = (
             nn.Dropout(dropout) if dropout > 0 else nn.Identity()
         )
         self.out_proj = nn.Linear(n_embd, n_embd, bias=bias, dtype=dtype)
-
-        nn.init.normal_(self.fixed_features, mean=0.0, std=1.0)
-        if not self.use_vanilla_attn:
-            nn.init.normal_(self.op_u, mean=0.0, std=1.0 / self.sqrt_head_dim)
-            nn.init.normal_(self.op_v, mean=0.0, std=1.0 / self.sqrt_head_dim)
+    
+        # flash attention make GPU go brrrrr but support is only in PyTorch >= 2.0
+        self.flash = hasattr(torch.nn.functional, "scaled_dot_product_attention")
+        if not self.flash:
+            print(
+                "WARNING: using slow attention. Flash Attention requires PyTorch >= 2.0"
+            )
+        
+        if not provided_fixed_embeddings:
+            nn.init.normal_(self.fixed_features, mean=0.0, std=0.02)
 
     def forward(
         self,
         x: torch.Tensor,
         mask: torch.Tensor,
         rope: Optional[Tuple[torch.Tensor, torch.Tensor]],
+        fixed_features: Optional[torch.Tensor]
     ) -> torch.Tensor:
-        if self.use_vanilla_attn:
-            return self.forward_vanilla_attn(x, mask, rope)
-        return self.forward_lambda_attn(x, mask, rope)
-
-    def forward_vanilla_attn(
-        self,
-        x: torch.Tensor,
-        mask: torch.Tensor,
-        rope: Optional[Tuple[torch.Tensor, torch.Tensor]],
-    ) -> torch.Tensor:
+        fixed_features_in_effect = (
+            fixed_features if fixed_features is not None else self.fixed_features
+        )
+        if fixed_features_in_effect is None:
+            raise ValueError("Fixed feature supplied neither via attn block nor by caller")
         batch_size, seq_len, _ = x.size()
-        broadcasted_fixed_features = self.fixed_features.expand(batch_size, -1, -1)
+        broadcasted_fixed_features = fixed_features_in_effect.expand(batch_size, -1, -1)
         x = torch.concat( (broadcasted_fixed_features, x), dim=1 )
         seq_len += self.n_fixed_embeddings
 
@@ -188,20 +164,33 @@ class LambdaAttention(nn.Module):
         ).transpose(1, 2)
 
         # Add rot pos emb to "intent" and "feature"
-        if rope is not None:
-            query, keys = RotaryPositionEmbedding.apply(
-                query, keys, rope
+        query, keys = RotaryPositionEmbedding.apply(
+            query, keys, (rope[0].unsqueeze(0), rope[1].unsqueeze(0))
+        )
+
+        # causal self-attention; Self-attend: (B, Nh, T, Dh) x (B, Nh, Dh, T) -> (B, Nh, T, T)
+        if self.flash:
+            # efficient attention using Flash Attention CUDA kernels
+            if mask is not None:
+                mask = mask.view(1, 1, seq_len, seq_len).expand(batch_size, -1, -1, -1)
+            attn = torch.nn.functional.scaled_dot_product_attention(
+                query=query,
+                key=keys,
+                value=values,
+                attn_mask=mask,
+                dropout_p=self.dropout if self.training else 0,
+                is_causal=(mask is None),
             )
+        else:
+            scores = torch.einsum('bhim,bhjm->bhij', query, keys) / self.sqrt_head_dim
+            scores = scores.masked_fill(~mask[None, None, :, :], float('-inf'))
 
-        scores = torch.einsum('bhim,bhjm->bhij', query, keys) / self.sqrt_head_dim
-        scores = scores.masked_fill(~mask[None, None, :, :], float('-inf'))
-
-        # Softmax into attn scores
-        attn_weights = F.softmax(scores, dim=-1)
-        # Revisit fwd & back to yield the attention result; batch, head, idx, head_dim
-        attn =  torch.einsum('bhij,bhjm->bhim', attn_weights, values)
-        # print(f"attn_w: \n{attn_weights}")
-        # print(f"attn: \n{attn}")
+            # Softmax into attn scores
+            attn_weights = F.softmax(scores, dim=-1)
+            # Revisit fwd & back to yield the attention result; batch, head, idx, head_dim
+            attn =  torch.einsum('bhij,bhjm->bhim', attn_weights, values)
+            # print(f"attn_w: \n{attn_weights}")
+            # print(f"attn: \n{attn}")
 
         output = attn.transpose(1, 2).reshape(
             batch_size, seq_len, self.n_embd)
@@ -212,145 +201,23 @@ class LambdaAttention(nn.Module):
         
         return output
 
-    def forward_lambda_attn(
-        self,
-        x: torch.Tensor,
-        mask: torch.Tensor,
-        rope: Optional[Tuple[torch.Tensor, torch.Tensor]],
-    ) -> torch.Tensor:
-        batch_size, seq_len, _ = x.size()
-        broadcasted_fixed_features = self.fixed_features.expand(batch_size, -1, -1)
-        x = torch.concat( (broadcasted_fixed_features, x), dim=1 )
-        seq_len += self.n_fixed_embeddings
-
-        # "Q" formulation
-        intent_operator = self.intent_operator(x).view(
-            batch_size, seq_len, self.n_head, self.head_dim
-        ).transpose(1, 2)
-        intent_operand = self.intent_operand(x).view(
-            batch_size, seq_len, self.n_head, self.head_dim
-        ).transpose(1, 2)
-
-        # "Key" formulation
-        characteristic_operator = self.characteristic_operator(x).view(
-            batch_size, seq_len, self.n_head, self.head_dim
-        ).transpose(1, 2)
-        characteristic_operand = self.characteristic_operand(x).view(
-            batch_size, seq_len, self.n_head, self.head_dim
-        ).transpose(1, 2)
-        
-        # Add rot pos emb to Q&K
-        if rope is not None:
-            intent_operator, characteristic_operator = RotaryPositionEmbedding.apply(
-                intent_operator, characteristic_operator, rope
-            )
-            intent_operand, characteristic_operand = RotaryPositionEmbedding.apply(
-                intent_operand, characteristic_operand, rope
-            )
-            
-        # "Value" formulation
-        # Since we have U >= V, muliplying U first is more efficient than multiplying V first.
-        # features = self.feature_proj(x).view(
-        #     batch_size, seq_len, self.n_head, self.head_dim
-        # ).transpose(1, 2)
-        # reshaped_e = x.reshape(
-        #     batch_size, seq_len, self.n_model_split_u, self.n_model_split_v
-        # )
-        # reshaped_u = self.op_u.reshape(
-        #     self.n_head, self.head_dim, self.n_model_split_u
-        # )
-        # reshaped_v = self.op_v.reshape(
-        #     self.n_head, self.n_model_split_v, self.head_dim
-        # )
-        # ue = torch.einsum("hiu,bkuv->bkhiv", reshaped_u, reshaped_e)
-        # operations = torch.einsum("bkhiv,hvj->bkhij", ue, reshaped_v)
-        # # batch, head, seq, head_dim, head_dim
-        # # Each position is sum of head_dim components - variance scale back
-        # operations = operations.permute(0, 2, 1, 3, 4).contiguous()
-        # if mask.ndim != 2 or mask.shape != (seq_len, seq_len):
-        #     raise ValueError(
-        #         f"Expected attention mask shape {(seq_len, seq_len)}, "
-        #         f"got {tuple(mask.shape)}"
-        #     )
-        # # calculated[bhij_] = matmul(operation_i, feature_j)
-        # # operation: bh[i/j]_ _, feature: bh[i/j]_
-        # calculated = torch.einsum('bhimn,bhjm->bhijn', operations, features)
-        # # print(operations.shape)
-        # # print(features.shape)
-        # # print(calculated.shape)
-
-        # # Compute attention fit scores
-        # scores_fwd = torch.einsum('bhim,bhjm->bhij', intent_operand, characteristic_operand)
-        # scores_back = torch.einsum('bhim,bhjm->bhij', intent_operator, characteristic_operator)
-        # # scores_raw = torch.einsum('bhim,bhjm->bhij', intent, features)
-        # # Mask out the not-allowed attention positions and i-i double counting
-        # mask_fwd = mask.clone()
-        # mask_back = mask.clone()
-        # mask_fwd.fill_diagonal_(False)
-        # scores = torch.concat( (scores_fwd, scores_back), dim=-1 ) / self.sqrt_head_dim
-        # mask_total = torch.concat( (mask_fwd, mask_back), dim=-1 )
-        # scores = scores.masked_fill(~mask_total[None, None, :, :], float('-inf'))
-        # # print(f"score_fwd: \n{scores_fwd}")
-        # # print(f"score_b: \n{scores_back}")
-        # # print(f"score: \n{scores}")
-
-        # # Softmax into attn scores
-        # attn_weights = F.softmax(scores, dim=-1)
-        # # Revisit fwd & back to yield the attention result; batch, head, idx, head_dim
-        # attn =  torch.einsum('bhij,bhijm->bhim', attn_weights[:,:,:,:seq_len], calculated) + \
-        #         torch.einsum('bhij,bhjim->bhim', attn_weights[:,:,:,seq_len:], calculated)
-        # # print(f"attn_w: \n{attn_weights}")
-        # # print(f"attn: \n{attn}")
-
-        features = self.feature_proj(x).view(
-            batch_size, seq_len, self.n_head, self.head_dim
-        ).transpose(1, 2)
-        lambda_gate = self.lambda_gate(x).view(
-            batch_size, seq_len, self.n_head, self.head_dim
-        ).transpose(1, 2)
-        # Compute attention fit scores
-        scores = torch.einsum('bhim,bhjm->bhij', intent_operand, characteristic_operand)
-        # scores_raw = torch.einsum('bhim,bhjm->bhij', intent, features)
-        # Mask out the not-allowed attention positions and i-i double counting
-        scores = scores.masked_fill(~mask[None, None, :, :], float('-inf')) / self.sqrt_head_dim
-
-        # Softmax into attn scores
-        attn_weights = F.softmax(scores, dim=-1)
-        # Revisit fwd & back to yield the attention result; batch, head, idx, head_dim
-        attn = torch.einsum('bhij,bhjm->bhim', attn_weights, F.silu(features))
-        attn *= lambda_gate
-
-        output = attn.transpose(1, 2).reshape(
-            batch_size, seq_len, self.n_embd)
-        output = self.out_proj(output)
-        output = self.resid_dropout(output)[
-            :, self.n_fixed_embeddings:, :
-        ]
-        
-        return output
-
-
-class NormalizedTransformerBlock(nn.Module):
+class TransformerBlock(nn.Module):
     def __init__(
         self,
-        config: NormalizedTransformerConfig,
+        config: SampGradAugGPTConfig,
         n_head: int,
-        use_vanilla_attn: bool,
     ):
         super().__init__()
         self.ln_1 = LayerNorm(config.n_embd, bias=config.bias)
-        self.attn = LambdaAttention(
+        self.attn = Attention(
             config.n_embd,
             n_head,
             config.dropout,
             config.bias,
-            use_vanilla_attn,
             config.n_fixed_embeddings,
-            config.n_model_split_u,
-            config.n_model_split_v,
+            config.recurrent_fixed_features,
             config.dtype,
         )
-        # TODO - test component performance impact
         self.ln_2 = LayerNorm(config.n_embd, bias=config.bias)
         self.mlp = MLP(config)
 
@@ -359,18 +226,20 @@ class NormalizedTransformerBlock(nn.Module):
         x: torch.Tensor,
         mask: torch.Tensor,
         rope: Optional[Tuple[torch.Tensor, torch.Tensor]],
+        fixed_features: Optional[torch.Tensor]
     ) -> torch.Tensor:
         x = x + self.attn(
             self.ln_1(x),
             mask=mask,
             rope=rope,
+            fixed_features=fixed_features
         )
         x = x + self.mlp(self.ln_2(x))
         return x
 
 
-class NormalizedTransformer(FusedCrossEntropyLoss, nn.Module):
-    def __init__(self, config: NormalizedTransformerConfig):
+class SampleGradAugmentedTransformer(FusedCrossEntropyLoss, nn.Module):
+    def __init__(self, config: SampGradAugGPTConfig):
         super().__init__()
         if config.n_head < 1:
             raise ValueError("n_head must be positive")
@@ -381,19 +250,6 @@ class NormalizedTransformer(FusedCrossEntropyLoss, nn.Module):
             raise ValueError(
                 "feature_selection_layers must be non-negative and less than n_layer"
             )
-        if not config.use_vanilla_attn:
-            if config.n_model_split_u < 1 or config.n_model_split_v < 1:
-                raise ValueError("Operation split dimensions must be positive")
-            if config.n_model_split_u * config.n_model_split_v != config.n_embd:
-                raise ValueError(
-                    "n_model_split_u * n_model_split_v must equal n_embd, "
-                    f"got {config.n_model_split_u} * {config.n_model_split_v} != {config.n_embd}"
-                )
-            if config.n_model_split_u < config.n_model_split_v:
-                print("n_model_split_u is less than n_model_split_v. \
-                    Unless this is arbitrary choice by omitting U or V, \
-                    consider swapping them for slightly more efficient multiplication."
-                )
         if config.n_embd % config.n_head != 0:
             raise ValueError("n_embd must be divisible by n_head")
         if config.feature_selection_heads < 1:
@@ -413,68 +269,98 @@ class NormalizedTransformer(FusedCrossEntropyLoss, nn.Module):
         self.token_embedding = nn.Embedding(
             config.vocab_size + 1, config.n_embd, dtype=config.dtype
         )
-        self.feature_rotary_embedding = RotaryPositionEmbedding(
-            max_seq_len=config.block_size + config.n_fixed_embeddings,
-            head_dim=config.n_embd // config.feature_selection_heads,
+        rope_dim = config.n_embd // config.feature_selection_heads
+        self.rotary_embedding = RotaryPositionEmbedding(
+            max_seq_len=config.block_size + 1,
+            head_dim=rope_dim,
             dtype=config.dtype,
         )
-        self.inference_rotary_embedding = RotaryPositionEmbedding(
-            max_seq_len=config.block_size + config.n_fixed_embeddings,
-            head_dim=config.n_embd // config.n_head,
-            dtype=config.dtype,
-        )
+
+        if self.config.recurrent_fixed_features:
+            self.fixed_features_encode = nn.Parameter(
+                torch.empty(1, config.n_fixed_embeddings, config.n_embd, dtype=config.dtype)
+            )
+            self.fixed_features_inference = nn.Parameter(
+                torch.empty(1, config.n_fixed_embeddings, config.n_embd, dtype=config.dtype)
+            )
+            self.fixed_features_decode = nn.Parameter(
+                torch.empty(1, config.n_fixed_embeddings, config.n_embd, dtype=config.dtype)
+            )
+        else:
+            self.fixed_features_encode = None
+            self.fixed_features_inference = None
+            self.fixed_features_decode = None
+
         # If not recurrent, don't init it at all - otherwise Muon will think it's in use
         shared_recurrent_block = (
-            NormalizedTransformerBlock(
-                config, config.n_head, use_vanilla_attn=config.use_vanilla_attn
+            TransformerBlock(
+                config, config.n_head
             )
             if config.recurrent_inference
             else None
         )
-        # Always use vanilla on feature selection
+        # Attention layers
         self.transformer = nn.ModuleDict(
             dict(
                 feature_selection=nn.ModuleList(
                     [
-                        NormalizedTransformerBlock(
+                        TransformerBlock(
                             config,
                             config.feature_selection_heads,
-                            use_vanilla_attn=True,
                         )
-                        for _ in range(config.feature_selection_layers)
+                        for _ in range(1, config.feature_selection_layers + 1)
                     ]
                 ),
-                recurrent=nn.ModuleList(
+                inference=nn.ModuleList(
                     [
                         shared_recurrent_block
-                        if shared_recurrent_block is not None
-                        else NormalizedTransformerBlock(
+                        if config.recurrent_inference
+                        else TransformerBlock(
                             config,
                             config.n_head,
-                            use_vanilla_attn=config.use_vanilla_attn,
                         )
                         for _ in range(
-                            config.n_layer - config.feature_selection_layers
+                            config.feature_selection_layers + 1, self.config.last_inference_layer + 1
+                        )
+                    ]
+                ),
+                decode=nn.ModuleList(
+                    [
+                        TransformerBlock(
+                            config,
+                            config.n_head,
+                        )
+                        for _ in range(
+                            self.config.last_inference_layer + 1, config.n_layer + 1
                         )
                     ]
                 ),
                 norm=LayerNorm(config.n_embd, bias=config.bias),
             )
         )
+        # Heads
         self.lm_head = nn.Linear(
             config.n_embd, config.vocab_size, bias=False, dtype=config.dtype
         )
-        self.mask_recovery_head = nn.Linear(
-            config.n_embd, config.vocab_size + 1, bias=False, dtype=config.dtype
-        )
-        if SHARE_HEAD_FOR_MASK:
-            self.masked_pred_head = self.lm_head
-        else:
-            self.masked_pred_head = nn.Linear(
-                config.n_embd, config.vocab_size, bias=False, dtype=config.dtype
-            )
+        self.masked_pred_head = self.lm_head
+        # self.masked_pred_head = nn.Linear(
+        #     config.n_embd, config.vocab_size, bias=False, dtype=config.dtype
+        # )
 
         self.apply(self._init_weights)
+        if self.config.recurrent_fixed_features:
+            nn.init.normal_(self.fixed_features_encode, mean=0.0, std=0.02)
+            nn.init.normal_(self.fixed_features_inference, mean=0.0, std=0.02)
+            nn.init.normal_(self.fixed_features_decode, mean=0.0, std=0.02)
+
+        self.has_sticky_batch = []
+        self.sticky_batch = []
+        self.sticky_batch_targets = []
+        for _ in range(self.config.sticky_batch_round_robin_versions):
+            self.has_sticky_batch.append(False)
+            self.sticky_batch.append(None)
+            self.sticky_batch_targets.append(None)
+        self.sticky_batch_round_robin_idx = 0
 
     @staticmethod
     def _init_weights(module: nn.Module):
@@ -510,7 +396,7 @@ class NormalizedTransformer(FusedCrossEntropyLoss, nn.Module):
         dists = positions[:, None] - positions[None, :] # i - j
         seq_to_seq = (dists >= 0) & (
             dists <= self.config.feature_selection_backward_distance
-        )# & (positions <= self.config.context_length) # TODO: context-only causal mask?
+        )
         seq_to_aug = torch.ones(
             seq_len,
             self.config.n_fixed_embeddings,
@@ -523,7 +409,7 @@ class NormalizedTransformer(FusedCrossEntropyLoss, nn.Module):
         ), dim=0)
         return concatenated
 
-    def _recurrent_mask(
+    def _inference_mask(
         self, seq_len: int, device: torch.device
     ) -> torch.Tensor:
         aug_to_aug = torch.eye(
@@ -541,9 +427,6 @@ class NormalizedTransformer(FusedCrossEntropyLoss, nn.Module):
         seq_to_seq = torch.tril(
             torch.ones(seq_len, seq_len, dtype=torch.bool, device=device)
         )
-        # positions = torch.arange(seq_len, device=device)
-        # seq_to_seq = seq_to_seq & \
-        #    (positions <= self.config.context_length) # TODO: context-only causal mask?
         seq_to_aug = torch.ones(
             seq_len,
             self.config.n_fixed_embeddings,
@@ -562,18 +445,31 @@ class NormalizedTransformer(FusedCrossEntropyLoss, nn.Module):
         targets: Optional[torch.Tensor] = None,
         return_accuracy: bool = False,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
-        batch_size, seq_len = batch.shape
+        base_batch_size, seq_len = batch.shape
+        is_inference = targets is None
+        is_training = self.training and not torch.is_inference_mode_enabled() and not is_inference
         # For inference, just return
-        if targets is None:
+        if is_inference:
             # The "regular" forward pass
             x = self._forward_blocks_before_head(batch)
             return self.lm_head(x)
+
+        # Sticky batch append
+        if self.has_sticky_batch[self.sticky_batch_round_robin_idx] and is_training:
+            batch_with_sticky = torch.concat( (batch, self.sticky_batch[self.sticky_batch_round_robin_idx]), dim=0)
+            targets_with_sticky = torch.concat( (targets, self.sticky_batch_targets[self.sticky_batch_round_robin_idx]), dim=0)
+            batch_size_with_sticky = batch_with_sticky.size(0)
+        else:
+            batch_with_sticky = batch
+            targets_with_sticky = targets
+            batch_size_with_sticky = base_batch_size
         
         # The "with loss" forward pass for training
         # Construction of original + masked_variants
         valid_mask = targets != -100
+        valid_mask_with_sticky = targets_with_sticky != -100
         positional_sample_weight = torch.ones(
-            (batch_size * MASK_VARIANTS_PER_SEQ, seq_len),
+            (batch_size_with_sticky * self.config.mask_variants_per_sequence, seq_len),
             dtype=float,
             device=batch.device
         )
@@ -584,16 +480,17 @@ class NormalizedTransformer(FusedCrossEntropyLoss, nn.Module):
         masked_seq_indexes = torch.multinomial(
             positional_sample_weight.float(),
             num_samples=1, 
-            replacement=MASK_VARIANTS_PER_SEQ >= seq_len - 1
+            replacement=self.config.mask_variants_per_sequence >= seq_len - 1
         )
-        batch_indices = torch.arange(batch_size * MASK_VARIANTS_PER_SEQ, device=batch.device)
-        repeated_batch = batch.repeat(MASK_VARIANTS_PER_SEQ, 1)
+        masked_variants_batch_indices = torch.arange(batch_size_with_sticky * self.config.mask_variants_per_sequence, device=batch.device)
+        repeated_batch = batch_with_sticky.repeat(self.config.mask_variants_per_sequence, 1)
         masked_batch = repeated_batch.clone()
-        masked_batch[batch_indices, masked_seq_indexes.squeeze()] = self.config.vocab_size
-        batch_aug = torch.concat( (batch, masked_batch) )
+        masked_batch[masked_variants_batch_indices, masked_seq_indexes.squeeze()] = self.config.vocab_size
+        batch_aug = torch.concat( (batch_with_sticky, masked_batch) )
         # Forward call
         x_aug: torch.Tensor = self._forward_blocks_before_head(batch_aug)
-        x_original, x_masked = x_aug[:batch_size, :, :], x_aug[batch_size:, :, :]
+        x_unmasked = x_aug[:batch_size_with_sticky, :, :]
+        x_masked = x_aug[batch_size_with_sticky:, :, :]
 
         # Gather accuracy metrics and compute the masked loss factors
         with torch.no_grad():
@@ -602,99 +499,146 @@ class NormalizedTransformer(FusedCrossEntropyLoss, nn.Module):
             after_fault_mask = seq_positions >= masked_seq_indexes
             swapped_original_tokens = torch.gather(
                 repeated_batch, dim=1, index=masked_seq_indexes)  # (B * n_variants, 1)
-            mask_recovery_tgts = torch.where(
-                after_fault_mask, 
-                swapped_original_tokens, 
-                self.config.vocab_size
-            )
-            masked_pred_targets = targets.repeat(MASK_VARIANTS_PER_SEQ, 1)
+            masked_pred_targets = targets_with_sticky.repeat(self.config.mask_variants_per_sequence, 1)
 
             # Next prediction relative weights
             seq_positions = torch.arange(seq_len, device=batch.device).unsqueeze(0)
-            original_pred_logits = self.lm_head(x_original)  # (Batch, Seq_len, Vocab_size)
+            original_pred_logits = self.lm_head(x_unmasked)  # (Batch, Seq_len, Vocab_size)
             mask_pred_logits = self.masked_pred_head(x_masked) # (Batch * n_variants, Seq_len, Vocab_size)
             original_pred_probs = torch.softmax(original_pred_logits, dim=-1)
             mask_pred_prob = torch.softmax(mask_pred_logits, dim=-1)
-            accuracy = original_pred_logits.argmax(dim=-1) == targets
+            accuracy = original_pred_logits[:base_batch_size, :, :].argmax(dim=-1) == targets
             accuracy.masked_fill_(~valid_mask, False) # This returned for monitoring
-            safe_targets = targets.clamp(min=0) # Prevent neg mask crash gather
+            safe_targets = targets_with_sticky.clamp(min=0) # Prevent neg mask crash gather
             original_target_probs = torch.gather(
                 original_pred_probs, dim=-1, index=safe_targets.unsqueeze(-1)
-            ).squeeze(-1).repeat(MASK_VARIANTS_PER_SEQ, 1) # (B * n_variants, T)
+            ).squeeze(-1) # (B, T)
             masked_target_prob = torch.gather(
                 mask_pred_prob, 
                 dim=-1, 
-                index=safe_targets.repeat(MASK_VARIANTS_PER_SEQ, 1).unsqueeze(-1)
+                index=safe_targets.repeat(self.config.mask_variants_per_sequence, 1).unsqueeze(-1)
             ).squeeze(-1) # (B * n_variants, T)
+            sampled_mask_original_probs = original_target_probs.repeat(self.config.mask_variants_per_sequence, 1)[
+                masked_variants_batch_indices % batch_size_with_sticky, masked_seq_indexes.squeeze()
+            ].unsqueeze(-1) # (B * n_variants, 1)
 
-            masked_pred_prob_diff = (original_target_probs - masked_target_prob).float()
+            # Original batch weight
+            original_batch_loss_wt = torch.ones(
+                (batch_size_with_sticky, seq_len), 
+                dtype=torch.float32, 
+                device=batch.device
+            )
+            # Masked batch weight
+            masked_pred_prob_diff = (original_target_probs.repeat(self.config.mask_variants_per_sequence, 1) - masked_target_prob).float()
             masked_pred_prob_wrong = (1 - masked_target_prob).float()
-            masked_pred_item_weight = (
-                masked_pred_prob_diff.clamp(min=0) + 
-                masked_pred_prob_wrong.clamp(min=0)
-            ).clamp(min=MASK_INFERENCE_PER_PRED_WEIGHT_BASE)
-            weight_sum = masked_pred_item_weight.sum()
-            masked_pred_item_weight = masked_pred_item_weight / weight_sum
-        
-        # Raw batch - CE loss for token ID
-        loss = self.cross_entropy_loss(x_original, self.lm_head, targets)
-        loss_norm = 1
-        # Raw batch - CE loss for has_error verdict
-        nomask_mask_recovery_tgts = torch.where(valid_mask, self.config.vocab_size, -100)
-        loss = loss + (
-            MASK_RECOVERY_LOSS_MULTI * self.cross_entropy_loss(
-                x_original, self.mask_recovery_head, nomask_mask_recovery_tgts
-            )
+            masked_batch_loss_wt = (
+                masked_pred_prob_diff.clamp(min=1e-9) + masked_pred_prob_wrong
+            ).clamp(min=self.config.masked_inference_loss_flat_factor)
+            masked_batch_loss_wt *= self.config.masked_inference_loss_flex_factor
+            # (V+1, B, T)
+            original_batch_loss_wt /= original_batch_loss_wt.sum()
+            masked_batch_loss_wt /= masked_batch_loss_wt.sum()
+            # TODO: delete?
+            # concat_loss_wt = torch.concat( 
+            #     (original_batch_loss_wt, masked_batch_loss_wt),
+            #     dim=0
+            # ).masked_fill_(
+            #     ~(valid_mask_with_sticky).repeat(self.config.mask_variants_per_sequence + 1, 1), 
+            #     0
+            # ).view(-1, sticky_batch_size, seq_len)
+            # # per_token_wt_sum = concat_loss_wt.sum(dim=0, keepdim=True)
+            # # concat_loss_wt /= per_token_wt_sum
+            # concat_loss_wt /= concat_loss_wt.sum()
+            # original_batch_loss_wt = concat_loss_wt[:1, :, :].view(-1, seq_len)
+            # masked_batch_loss_wt = concat_loss_wt[1:, :, :].view(-1, seq_len)
+            
+        loss_norm = 0
+        # Raw batch for train & eval - CE loss for token ID
+        loss = self.cross_entropy_loss(
+            x_unmasked, 
+            self.lm_head, 
+            targets_with_sticky,
+            # item_weight=original_batch_loss_wt,
+            # item_weight_nonorm=False
         )
-        loss_norm += MASK_RECOVERY_LOSS_MULTI
-        # Masked batch - CE loss for mask recovery
-        loss = loss + (
-            MASK_RECOVERY_LOSS_MULTI * 
-            self.cross_entropy_loss(
-                x_masked, self.mask_recovery_head, mask_recovery_tgts
+        loss_norm += 1
+        if is_training and self.config.mask_variants_per_sequence > 0:
+            # Masked batch for training only - CE loss for masked prediction
+            # # TODO - what if only masked loss?
+            # loss = loss + self.config.mask_variants_per_sequence * (
+            #     self.cross_entropy_loss(
+            #         x_masked, 
+            #         self.masked_pred_head, 
+            #         masked_pred_targets,
+            #         # item_weight=masked_batch_loss_wt,
+            #         # item_weight_nonorm=False
+            #     )
+            # )
+            # loss_norm += self.config.mask_variants_per_sequence
+            loss = self.config.mask_variants_per_sequence * (
+                self.cross_entropy_loss(
+                    x_masked, 
+                    self.masked_pred_head, 
+                    masked_pred_targets,
+                    # item_weight=masked_batch_loss_wt,
+                    # item_weight_nonorm=False
+                )
             )
-        )
-        loss_norm += MASK_RECOVERY_LOSS_MULTI
-        # Masked batch - CE loss for masked prediction
-        loss = loss + (
-            MASK_INFERENCE_LOSS_MULTI * 
-            self.cross_entropy_loss(
-                x_masked, 
-                self.masked_pred_head, 
-                masked_pred_targets,
-                item_weight=masked_pred_item_weight,
-            )
-        )
-        loss_norm += MASK_INFERENCE_LOSS_MULTI
+            loss_norm = self.config.mask_variants_per_sequence
+        loss /= loss_norm
 
-        # Loss norm
-        loss = loss / loss_norm
+        # import random
+        # if random.randint(0, 50) == 1:
+        #     if self.has_sticky_batch[self.sticky_batch_round_robin_idx]:
+        #         print("sticky pool size", self.sticky_batch[self.sticky_batch_round_robin_idx].shape, self.sticky_batch[0])
+        #     print("batch (with sticky)", batch_with_sticky.shape, batch_with_sticky[0])
+        #     print("masked sub-batch", masked_batch.shape, masked_batch[0])
+        #     print("tgt (with sticky)", targets_with_sticky.shape, targets_with_sticky[0])
+        #     # print("replaced tgt", masked_pred_targets.shape, masked_pred_targets[0])
+        #     print("original_target_probs", original_target_probs.shape, original_target_probs[0])
+        #     print("masked_target_prob", masked_target_prob.shape, masked_target_prob[0])
+        #     print("masked_pred_prob_diff", masked_pred_prob_diff.shape, masked_pred_prob_diff[0])
+        #     print("original batch pred weight", original_batch_loss_wt[0])
+        #     print("replaced masked pred weight", masked_batch_loss_wt[0])
 
-        import random
-        if random.randint(0, 50) == 1:
-            recovery_logit = self.mask_recovery_head(x_masked)
-            recovery_prob = torch.softmax(recovery_logit, dim=-1)
-            recovery_target_prob = torch.gather(
-                recovery_prob, dim=-1, index=mask_recovery_tgts.clamp(min=0).unsqueeze(-1)
-            ).squeeze(-1)
-            mask_pred_logits = self.masked_pred_head(x_masked)
-            mask_pred_prob = torch.softmax(mask_pred_logits, dim=-1)
-            mask_pred_target_prob = torch.gather(
-                mask_pred_prob, dim=-1, index=safe_targets.unsqueeze(-1)
-            ).squeeze(-1)
-            print("batch", batch.shape, batch[0])
-            print("tgt", targets.shape, targets[0])
-            # print("probs", probs.shape, probs[0])
-            # print("logits", logits.shape, logits[0])
-            print("masked sub-batch", masked_batch.shape, masked_batch[0])
-            # print("replaced tgt", masked_pred_targets.shape, masked_pred_targets[0])
-            print("replaced mask recovery target", mask_recovery_tgts.shape, mask_recovery_tgts[0])
-            print("replaced mask recovery prob", recovery_target_prob.shape, recovery_target_prob[0])
-            print("replaced pred prob diff", masked_pred_prob_diff[0])
-            print("replaced pred prob wrong", masked_pred_prob_wrong[0])
-            print("replaced pred wt", masked_pred_item_weight[0])
-            print("replaced masked pred weight", masked_pred_item_weight[0])
-            print("replaced masked pred prob", mask_pred_target_prob.shape, mask_pred_target_prob[0])
+        if is_training and self.config.sticky_batch_size_batch_ratio > 0.0:
+            with torch.no_grad():
+                rounded_sticky_size = int(round(
+                    base_batch_size * self.config.sticky_batch_size_batch_ratio))
+                # Compute each item's prediction prob
+                # (P, T) for seq/tgt, (P,) for prob where P may < pool limit during start
+                self.sticky_batch[self.sticky_batch_round_robin_idx] = batch
+                self.sticky_batch_targets[self.sticky_batch_round_robin_idx] = targets
+                if self.sticky_batch[self.sticky_batch_round_robin_idx].size(0) > rounded_sticky_size:
+                    last_original_batch_probs = original_target_probs[:base_batch_size, :]
+                    last_original_batch_probs = last_original_batch_probs.masked_fill_(~valid_mask, 1.0)
+                    last_original_batch_probs = torch.log( last_original_batch_probs.clamp(min=1e-9) )
+                    last_original_batch_probs = last_original_batch_probs.sum(dim=-1)
+                    sticky_batch_sample_wts_pre_exp = -last_original_batch_probs
+                    sticky_batch_sample_wts = torch.exp(
+                        sticky_batch_sample_wts_pre_exp
+                        - sticky_batch_sample_wts_pre_exp.max()
+                    )
+                    # Sample by inverse normalized prob
+                    last_full_batch_probs_least_indexes = torch.multinomial(
+                        sticky_batch_sample_wts,
+                        num_samples=rounded_sticky_size,
+                    )
+                    self.sticky_batch[self.sticky_batch_round_robin_idx] = (
+                        self.sticky_batch
+                            [self.sticky_batch_round_robin_idx]
+                            [last_full_batch_probs_least_indexes, :]
+                    )
+                    self.sticky_batch_targets[self.sticky_batch_round_robin_idx] = (
+                        self.sticky_batch_targets
+                            [self.sticky_batch_round_robin_idx]
+                            [last_full_batch_probs_least_indexes, :]
+                    )
+                self.has_sticky_batch[self.sticky_batch_round_robin_idx] = True
+                self.sticky_batch_round_robin_idx = (
+                    (self.sticky_batch_round_robin_idx + 1) 
+                    % self.config.sticky_batch_round_robin_versions
+                )
 
         if return_accuracy:
             return loss, accuracy
@@ -711,44 +655,66 @@ class NormalizedTransformer(FusedCrossEntropyLoss, nn.Module):
             )
 
         x = self.token_embedding(batch)
-        feature_positions = torch.arange(self.config.n_fixed_embeddings + seq_len, device=batch.device).expand(
-            batch.size(0), -1
+        emb_positions = torch.arange(
+            self.config.n_fixed_embeddings + seq_len, 
+            device=batch.device
         )
-        feature_rope = self.feature_rotary_embedding(feature_positions)
+        # RoPE, masking and args preparation
+        rope = self.rotary_embedding(emb_positions)
         feature_mask = self._feature_selection_mask(seq_len, batch.device)
+        inference_mask = self._inference_mask(seq_len, batch.device)
+
+        kwargs_encode = {
+            "mask": feature_mask,
+            "rope": rope
+        }
+        kwargs_inference = {
+            "mask": inference_mask,
+        }
+        kwargs_decode = {
+            "mask": inference_mask,
+        }
+        if self.config.rope_enabled_for_inference:
+            kwargs_inference["rope"] = rope
+            kwargs_decode["rope"] = rope
+        else:
+            kwargs_inference["rope"] = None
+            kwargs_decode["rope"] = None
+        if self.config.recurrent_fixed_features:
+            kwargs_encode["fixed_features"] = self.fixed_features_encode
+            kwargs_inference["fixed_features"] = self.fixed_features_inference
+            kwargs_decode["fixed_features"] = self.fixed_features_decode
+        else:
+            kwargs_encode["fixed_features"] = None
+            kwargs_inference["fixed_features"] = None
+            kwargs_decode["fixed_features"] = None
+            
         for block in self.transformer.feature_selection:
             x = block(
                 x,
-                mask=feature_mask,
-                rope=feature_rope,
+                **kwargs_encode
             )
-
-        inference_positions = torch.arange(
-            self.config.n_fixed_embeddings + seq_len, device=batch.device
-        ).expand(
-            batch.size(0), -1
-        )
-        inference_rope = self.inference_rotary_embedding(inference_positions)
-        recurrent_mask = self._recurrent_mask(seq_len, batch.device)
-        for block in self.transformer.recurrent:
-            kwargs = {
-                "mask": recurrent_mask,
-            }
-            kwargs["rope"] = inference_rope if self.config.rope_enabled_for_inference else None
+        for block in self.transformer.inference:
             x = block(
                 x,
-                **kwargs
+                **kwargs_inference
             )
+        for block in self.transformer.decode:
+            x = block(
+                x,
+                **kwargs_decode
+            )
+
         x = self.transformer.norm(x)
 
         return x
 
 
-class NormalizedModel(ModelBase):
-    def __init__(self, config: NormalizedTransformerConfig):
+class SampleGradAugmentedModel(ModelBase):
+    def __init__(self, config: SampGradAugGPTConfig):
         super().__init__()
         self.config = config
-        self.model = NormalizedTransformer(config).to(dtype=config.dtype)
+        self.model = SampleGradAugmentedTransformer(config).to(dtype=config.dtype)
         self._pair_accuracy_counts = None
         self._pair_accuracy_correct = None
         self.optimizer_muon: Optional[torch.optim.Optimizer] = None

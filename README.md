@@ -43,13 +43,9 @@ BST model with SGD optimizer
 BST model with Muon optimizer
 
 
-### Normalized Transformer
-#### normalized_vanilla.yaml
-Feature RNN model with attention logit norm + vanilla attention blocks
-#### normalized_lambda.yaml
-Feature RNN model with attention logit norm + lambda attention blocks
-#### normalized_lambda_muon.yaml
-Feature RNN model with attention logit norm, lambda attention blocks and Muon optimizer
+### Transformer with Sampling & Gradient Augmentation
+#### augmented_lambda.yaml
+GPT model with both sampling and gradient augmentations
 
 
 

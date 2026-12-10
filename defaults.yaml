@@ -71,7 +71,7 @@ data:
   stargraph_max_nodes: 50
 
 model:
-  # "gpt" or "normalized" when use_bst is false
+  # "gpt" or "augmented" when use_bst is false
   architecture: gpt
   n_layer: 8
   n_head: 8
@@ -97,19 +97,28 @@ model:
   # What to predict for gap size 1: "next_token" or "eos"
   bst_single_gap_prediction_mode: eos
 
-  # Normalized transformer options
-  # Feature selecion layers - count , head and backward mask window size
+  # Augmented transformer options
+  # Feature selection layers - count , head and backward mask window size
   feature_selection_layers: 4
   feature_selection_heads: 4
   feature_selection_backward_distance: 7
   # Inference layers options
+  last_inference_layer: 7
   rope_enabled_for_inference: true
   recurrent_inference: false
-  use_vanilla_attn: true
-  # U and V for operation transformation, with UV = n_model and U > V 
-  n_model_split_u: 32
-  n_model_split_v: 24
-  orthogonal_regularization_factor: 0.0
+  n_fixed_embeddings: 0
+  recurrent_fixed_features: False
+  # Number of masked copies of full batch per step
+  mask_variants_per_sequence: 1
+  # Masked loss multiplier that scale with the token's masked prediction error + masking effect
+  masked_inference_loss_flex_factor: 0.0
+  # Masked loss multiplier get clamped as min=this
+  masked_inference_loss_flat_factor: 0.0
+  # The ratio of (sticky batch size)/(original batch size), should be less than 1
+  sticky_batch_size_batch_ratio: 0.5
+  # The round-robin versions of sticky batch; this many sticky batches are saved
+  # Recorded sticky batches will play after this number of batches 
+  sticky_batch_round_robin_versions: 24
 
   # GPT specific options
   # "next_token" or "fim"

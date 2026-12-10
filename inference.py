@@ -21,7 +21,7 @@ from data.pretokenized import PretokenizedDataModule
 from data.stargraph import StarGraphDataModule
 from data.tinystories import TinyStoriesDataModule
 from model_bst import BST
-from model_normalized import NormalizedModel
+from model_gpt_samp_grad_aug import SampleGradAugmentedModel
 from model_gpt import GPT
 
 
@@ -109,7 +109,7 @@ class Inference:
         self,
         fabric: L.Fabric,
         config,
-        model: Union[BST, GPT, NormalizedModel],
+        model: Union[BST, GPT, SampleGradAugmentedModel],
         tokenizer,
         top_k: int = None,  # limit sampling to top K next tokens
         add_eos_token: bool = True,  # add EOS token to start of prompt and end of goal
@@ -244,7 +244,7 @@ class Inference:
                 logits = self.model.text_head(fwd_ctx, bwd_ctx)[:, 0, :]
                 results.append(logits.float().squeeze(0))
 
-            elif isinstance(self.model, (GPT, NormalizedModel)):
+            elif isinstance(self.model, (GPT, SampleGradAugmentedModel)):
                 out = self.model.model(case)
                 logits = out[0] if isinstance(out, tuple) else out
                 results.append( logits[0].float().squeeze() )
@@ -334,9 +334,9 @@ class Inference:
             goal = batch[i, -suffix_len:]
 
             # Sampling methods for GPT model
-            if isinstance(model, (GPT, NormalizedModel)):
+            if isinstance(model, (GPT, SampleGradAugmentedModel)):
                 if config.model.gpt_mode == "fim":
-                    if isinstance(model, (NormalizedModel)):
+                    if isinstance(model, (SampleGradAugmentedModel)):
                         raise ValueError(
                             f"{type(model).__name__} supports only next-token "
                             "mode; FIM infilling is not supported."
@@ -401,7 +401,7 @@ class Inference:
             else:
                 raise ValueError(
                     f"Model not valid. {type(model)} is not supported. "
-                    "Must be BST, GPT, or Normalized Transformer."
+                    "Must be BST, GPT, or Augmented Transformer."
                 )
 
     def _untokenize(self, tokens: torch.Tensor) -> str:

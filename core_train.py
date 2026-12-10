@@ -18,10 +18,10 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from model_base import ModelBase
 from model_bst import BST, BSTConfig
 from model_gpt import GPT, GPTConfig, Block
-from model_normalized import (
-    NormalizedModel,
-    NormalizedTransformerConfig,
-    NormalizedTransformerBlock,
+from model_gpt_samp_grad_aug import (
+    SampleGradAugmentedModel,
+    SampGradAugGPTConfig,
+    TransformerBlock,
 )
 
 # flaatten the metric json - make the csv more readable with more columns
@@ -72,9 +72,9 @@ def initialize_model(
         if config.model.architecture == "gpt":
             ModelClass = GPT
             ModelConfigClass = GPTConfig
-        elif config.model.architecture == "normalized":
-            ModelClass = NormalizedModel
-            ModelConfigClass = NormalizedTransformerConfig
+        elif config.model.architecture == "augmented":
+            ModelClass = SampleGradAugmentedModel
+            ModelConfigClass = SampGradAugGPTConfig
         else:
             raise ValueError(
                 f"Unknown model architecture: {config.model.architecture}"
@@ -108,14 +108,14 @@ def initialize_model(
             "bst_pair_subsample_rate": config.model.bst_pair_subsample_rate,
             "bst_single_gap_prediction_mode": config.model.bst_single_gap_prediction_mode,
         }
-    elif config.model.architecture in {"normalized"}:
+    elif config.model.architecture in {"augmented"}:
         if config.model.gpt_mode != "next_token":
             raise ValueError(
                 f"{config.model.architecture} supports only next-token mode; "
                 "FIM infilling is not supported."
             )
         model_args.pop("eos_token_id")
-        config_defaults = NormalizedTransformerConfig()
+        config_defaults = SampGradAugGPTConfig()
         model_args.update(
             context_length=config.model.context_length,
             feature_selection_layers=config.model.get(
@@ -128,6 +128,9 @@ def initialize_model(
                 "feature_selection_backward_distance",
                 config_defaults.feature_selection_backward_distance,
             ),
+            last_inference_layer=config.model.get(
+                "last_inference_layer", config_defaults.last_inference_layer
+            ),
             rope_enabled_for_inference=config.model.get(
                 "rope_enabled_for_inference",
                 config_defaults.rope_enabled_for_inference,
@@ -135,18 +138,26 @@ def initialize_model(
             recurrent_inference=config.model.get(
                 "recurrent_inference", config_defaults.recurrent_inference
             ),
-            use_vanilla_attn=config.model.get(
-                "use_vanilla_attn", config_defaults.use_vanilla_attn
+            n_fixed_embeddings=config.model.get(
+                "n_fixed_embeddings", config_defaults.n_fixed_embeddings
             ),
-            n_model_split_u=config.model.get(
-                "n_model_split_u", config_defaults.n_model_split_u
+            recurrent_fixed_features=config.model.get(
+                "recurrent_fixed_features", config_defaults.recurrent_fixed_features
             ),
-            n_model_split_v=config.model.get(
-                "n_model_split_v", config_defaults.n_model_split_v
+            mask_variants_per_sequence=config.model.get(
+                "mask_variants_per_sequence", config_defaults.mask_variants_per_sequence
             ),
-            orthogonal_regularization_factor=config.model.get(
-                "orthogonal_regularization_factor",
-                config_defaults.orthogonal_regularization_factor,
+            masked_inference_loss_flex_factor=config.model.get(
+                "masked_inference_loss_flex_factor", config_defaults.masked_inference_loss_flex_factor
+            ),
+            masked_inference_loss_flat_factor=config.model.get(
+                "masked_inference_loss_flat_factor", config_defaults.masked_inference_loss_flat_factor
+            ),
+            sticky_batch_size_batch_ratio=config.model.get(
+                "sticky_batch_size_batch_ratio", config_defaults.sticky_batch_size_batch_ratio
+            ),
+            sticky_batch_round_robin_versions=config.model.get(
+                "sticky_batch_round_robin_versions", config_defaults.sticky_batch_round_robin_versions
             ),
         )
     else:
@@ -303,7 +314,7 @@ def shard_model(
                 submodule,
                 (
                     Block,
-                    NormalizedTransformerBlock,
+                    TransformerBlock,
                 ),
             ):
                 submodule = fully_shard(
@@ -368,6 +379,12 @@ class Trainer:
         """
         Call this to start training.
         """
+        # Set the precision to medium to speedup matmul
+        try:
+            torch.set_float32_matmul_precision("medium")
+        except Exception:
+            print("\n[Warning] Failed to set float32 matmul precision to medium.\n")
+
         # Initialize dataloaders
         self.train_dataloader = datamodule.train_dataloader()
         self.val_dataloader = datamodule.val_dataloader()

@@ -226,6 +226,7 @@ class FusedCrossEntropyLoss:
         per_token_loss: torch.Tensor,
         targets_flat: torch.Tensor,
         item_weight_flat: Optional[torch.Tensor],
+        item_weight_nonorm: bool
     ) -> torch.Tensor:
         if item_weight_flat is None:
             valid = targets_flat != -100
@@ -248,10 +249,12 @@ class FusedCrossEntropyLoss:
                 return per_token_loss.sum() * 0.0
             return per_token_loss[valid].mean()
 
-        # Normalize over valid items so mean weight on valid tokens is 1.0
-        num_valid = valid.sum().to(dtype=torch.float32)
-        normalized_weights = weights * (num_valid / weight_sum)
-        return (per_token_loss.float() * normalized_weights).sum() / num_valid.clamp(min=1.0)
+        # Normalize over valid items so mean weight on valid tokens does not exceed 1.0
+        if item_weight_nonorm and weight_sum < 1 + 1e-9:
+            normalized_weights = weights
+        else:
+            normalized_weights = weights / weight_sum
+        return (per_token_loss.float() * normalized_weights).sum()
 
     def cross_entropy_loss(
         self,
@@ -259,6 +262,7 @@ class FusedCrossEntropyLoss:
         last_layer: nn.Linear,
         targets: torch.Tensor,
         item_weight: Optional[torch.Tensor] = None,
+        item_weight_nonorm: bool = False
     ) -> torch.Tensor:
         """
         Compute result of passing input through last_layer
@@ -280,11 +284,19 @@ class FusedCrossEntropyLoss:
 
         if self.config.use_fused:
             return self._fused_cross_entropy_loss(
-                input_flat, last_layer, targets_flat, item_weight_flat=item_weight_flat
+                input_flat, 
+                last_layer, 
+                targets_flat, 
+                item_weight_flat=item_weight_flat, 
+                item_weight_nonorm=item_weight_nonorm
             )
         else:
             return self._standard_cross_entropy_loss(
-                input_flat, last_layer, targets_flat, item_weight_flat=item_weight_flat
+                input_flat, 
+                last_layer, 
+                targets_flat, 
+                item_weight_flat=item_weight_flat, 
+                item_weight_nonorm=item_weight_nonorm
             )
 
     # Fused kernel causes problems with torch.compile
@@ -295,6 +307,7 @@ class FusedCrossEntropyLoss:
         last_layer: nn.Linear,
         targets_flat: torch.Tensor,
         item_weight_flat: Optional[torch.Tensor] = None,
+        item_weight_nonorm: bool = False
     ) -> torch.Tensor:
         # Make sure tensors are contiguous
         input_flat = input_flat.contiguous()
@@ -313,7 +326,7 @@ class FusedCrossEntropyLoss:
         per_token_loss = self._fused_loss_fn_none(
             weight, input_flat, targets_flat, bias=bias
         )
-        return self._apply_item_weights(per_token_loss, targets_flat, item_weight_flat)
+        return self._apply_item_weights(per_token_loss, targets_flat, item_weight_flat, item_weight_nonorm)
 
     def _standard_cross_entropy_loss(
         self,
@@ -321,6 +334,7 @@ class FusedCrossEntropyLoss:
         last_layer: nn.Linear,
         targets_flat: torch.Tensor,
         item_weight_flat: Optional[torch.Tensor] = None,
+        item_weight_nonorm: bool = False
     ) -> torch.Tensor:
         logits = last_layer(input_flat)
         if item_weight_flat is None:
@@ -329,7 +343,7 @@ class FusedCrossEntropyLoss:
         per_token_loss = F.cross_entropy(
             logits, targets_flat, ignore_index=-100, reduction="none"
         )
-        return self._apply_item_weights(per_token_loss, targets_flat, item_weight_flat)
+        return self._apply_item_weights(per_token_loss, targets_flat, item_weight_flat, item_weight_nonorm)
 
 
 class RotaryPositionEmbedding:
@@ -465,41 +479,6 @@ class LayerNorm(nn.Module):
             # just use RMSNorm
             return F.rms_norm(input, self.weight.shape, self.weight, self.eps)
 
-class MaskedIndexINorm(nn.Module):
-    """Normalize pre-softmax scores over index_i per (batch, head) for unmasked entries."""
-
-    def __init__(self, eps: float = 1e-5):
-        super().__init__()
-        self.eps = eps
-
-    def forward(self, scores: torch.Tensor, mask_inclusion: torch.Tensor) -> torch.Tensor:
-        # scores: (B, H, I, J), mask: (I, J) bool
-        if mask_inclusion.dtype != torch.bool:
-            mask_inclusion = mask_inclusion.to(dtype=torch.bool)
-        # The I,J dims must match
-        if mask_inclusion.shape != scores.shape[-2:]:
-            raise ValueError(
-                f"Expected mask shape {scores.shape[-2:]}, got {tuple(mask_inclusion.shape)}"
-            )
-
-        orig_dtype = scores.dtype
-        x = scores.float()
-        # Sum over the key dim (J) for each query (I)
-        count = mask_inclusion.sum(dim=-1, keepdim=True).clamp(min=1)
-
-        # Mean and variance over dim=-2 (index_i) for each (B, H, J)
-        # Don't use mean/std since the 0.0 fallback ruins the result accuracy
-        masked_x = torch.where(mask_inclusion, x, 0.0)
-        mean = masked_x.sum(dim=-1, keepdim=True) / count
-
-        centered = torch.where(mask_inclusion, x - mean, 0.0)
-        var = (centered * centered).sum(dim=-1, keepdim=True) / count
-        # print("MaskedIndexNorm: mean", mean, "var", var, "count", count)
-        # print("MaskedIndexNorm: mean", scores.shape, mean.shape, "var", var.shape, "count", count.shape)
-        normed = centered * torch.rsqrt(var + self.eps)
-
-        # Keep non-masked entries normalized; preserve original values elsewhere
-        return torch.where(mask_inclusion, normed, x).to(dtype=orig_dtype)
 
 class SwiGLU(nn.Module):
     """Linear layer with SwiGLU activation function"""
