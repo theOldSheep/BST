@@ -1,0 +1,94 @@
+# For Training:
+# Scroll down for comparison commands
+
+# For stargraph (Remember to rename the timestamp-based subfolders after done to avoid ambiguity)
+python train.py --config config/preset/gpt.yaml data.stargraph_data_path="data/stargraph/graph_5_5_sample_1000000.txt"
+python train.py --config config/preset/gpt_muon.yaml data.stargraph_data_path="data/stargraph/graph_5_5_sample_1000000.txt"
+python train.py --config config/preset/bst.yaml data.stargraph_data_path="data/stargraph/graph_5_5_sample_1000000.txt"
+python train.py --config config/preset/bst_muon.yaml data.stargraph_data_path="data/stargraph/graph_5_5_sample_1000000.txt"
+
+# For treegraph (Remember to rename the timestamp-based subfolders after done to avoid ambiguity)
+python train.py --config config/preset/gpt_muon.yaml data.stargraph_data_path="data/stargraph/graph_5_5_sample_1000000_edgeswap_general_tree.txt"
+python train.py --config config/preset/bst_muon.yaml data.stargraph_data_path="data/stargraph/graph_5_5_sample_1000000_edgeswap_general_tree.txt"
+
+# For additional comparison for hyperparam via stargraph
+python train.py --config config/preset/aug_gpt_1robin.yaml data.stargraph_data_path="data/stargraph/graph_5_5_sample_1000000.txt"
+python train.py --config config/preset/aug_gpt_12robin.yaml data.stargraph_data_path="data/stargraph/graph_5_5_sample_1000000.txt"
+python train.py --config config/preset/aug_gpt_30robin.yaml data.stargraph_data_path="data/stargraph/graph_5_5_sample_1000000.txt"
+python train.py --config config/preset/aug_gpt_60robin.yaml data.stargraph_data_path="data/stargraph/graph_5_5_sample_1000000.txt"
+python train.py --config config/preset/aug_gpt_06pct.yaml data.stargraph_data_path="data/stargraph/graph_5_5_sample_1000000.txt"
+python train.py --config config/preset/aug_gpt_15pct.yaml data.stargraph_data_path="data/stargraph/graph_5_5_sample_1000000.txt"
+python train.py --config config/preset/aug_gpt_33pct.yaml data.stargraph_data_path="data/stargraph/graph_5_5_sample_1000000.txt"
+python train.py --config config/preset/aug_gpt_mask_only.yaml data.stargraph_data_path="data/stargraph/graph_5_5_sample_1000000.txt"
+python train.py --config config/preset/aug_gpt_sticky_only.yaml data.stargraph_data_path="data/stargraph/graph_5_5_sample_1000000.txt"
+python train.py --config config/preset/aug_gpt_sticky_mask.yaml data.stargraph_data_path="data/stargraph/graph_5_5_sample_1000000.txt"
+
+# For additional comparison for hyperparam via treegraph
+python train.py --config config/preset/aug_gpt_1robin.yaml data.stargraph_data_path="data/stargraph/graph_5_5_sample_1000000_edgeswap_general_tree.txt"
+python train.py --config config/preset/aug_gpt_12robin.yaml data.stargraph_data_path="data/stargraph/graph_5_5_sample_1000000_edgeswap_general_tree.txt"
+python train.py --config config/preset/aug_gpt_30robin.yaml data.stargraph_data_path="data/stargraph/graph_5_5_sample_1000000_edgeswap_general_tree.txt"
+python train.py --config config/preset/aug_gpt_60robin.yaml data.stargraph_data_path="data/stargraph/graph_5_5_sample_1000000_edgeswap_general_tree.txt"
+python train.py --config config/preset/aug_gpt_06pct.yaml data.stargraph_data_path="data/stargraph/graph_5_5_sample_1000000_edgeswap_general_tree.txt"
+python train.py --config config/preset/aug_gpt_15pct.yaml data.stargraph_data_path="data/stargraph/graph_5_5_sample_1000000_edgeswap_general_tree.txt"
+python train.py --config config/preset/aug_gpt_33pct.yaml data.stargraph_data_path="data/stargraph/graph_5_5_sample_1000000_edgeswap_general_tree.txt"
+python train.py --config config/preset/aug_gpt_mask_only.yaml data.stargraph_data_path="data/stargraph/graph_5_5_sample_1000000_edgeswap_general_tree.txt"
+python train.py --config config/preset/aug_gpt_sticky_only.yaml data.stargraph_data_path="data/stargraph/graph_5_5_sample_1000000_edgeswap_general_tree.txt"
+python train.py --config config/preset/aug_gpt_sticky_mask.yaml data.stargraph_data_path="data/stargraph/graph_5_5_sample_1000000_edgeswap_general_tree.txt"
+
+
+
+
+
+# For visualizing single item's convergence process:
+
+# File name: det_gpt_muon_stargraph
+python visualize_pair_accuracy.py "out/gpt_muon/stargraph"
+# File name: det_bst_muon_stargraph
+python visualize_pair_accuracy.py "out/bst_muon/stargraph"
+# File name: det_aug_sticky_only_stargraph
+python visualize_pair_accuracy.py "out/aug_gpt_sticky_only/stargraph"
+
+# File name: det_gpt_muon_treegraph
+python visualize_pair_accuracy.py "out/bst_muon/treegraph"
+# File name: det_bst_muon_treegraph
+python visualize_pair_accuracy.py "out/gpt_muon/treegraph"
+# File name: det_aug_sticky_only_treegraph
+python visualize_pair_accuracy.py "out/aug_gpt_sticky_only/treegraph"
+
+
+
+
+# For comparison:
+
+# Stargraph - compare bst/gpt/grad-augmented-gpt under AdamW vs Muon
+# File name: comp_gpt_bst_adamw_muon_stargraph
+python visualize_pair_accuracy.py "out/gpt/stargraph|out/gpt_muon/stargraph|out/bst/stargraph|out/bst_muon/stargraph"
+# Stargraph - compare bst/gpt/grad-augmented-gpt under Muon
+# File name: comp_bst_gpt_aug_best_stargraph
+python visualize_pair_accuracy.py "out/bst_muon/stargraph|out/gpt_muon/stargraph|out/aug_gpt_sticky_only/stargraph"
+
+# Treegraph - compare bst/gpt/grad-augmented-gpt under Muon
+# File name: comp_bst_gpt_aug_best_treegraph
+python visualize_pair_accuracy.py "out/bst_muon/treegraph|out/gpt_muon/treegraph|out/aug_gpt_sticky_only/treegraph"
+
+
+
+# For see the hyperparameter tuning process & why the sticky-only was selected to represent the proposed augmentation technique
+
+# hyperparam - different augmentation variations on round robin interval
+# File name: hyp_robin_count_stargraph
+python visualize_pair_accuracy.py "out/gpt_muon/stargraph|out/aug_gpt_1robin/stargraph|out/aug_gpt_12robin/stargraph|out/aug_gpt_30robin/stargraph|out/aug_gpt_60robin/stargraph"
+# File name: hyp_robin_count_treegraph
+python visualize_pair_accuracy.py "out/gpt_muon/treegraph|out/aug_gpt_1robin/treegraph|out/aug_gpt_12robin/treegraph|out/aug_gpt_30robin/treegraph|out/aug_gpt_60robin/treegraph"
+
+# hyperparam - different augmentation variations on sticky batch ratio
+# File name: hyp_resample_percentage_stargraph
+python visualize_pair_accuracy.py "out/gpt_muon/stargraph|out/aug_gpt_06pct/stargraph|out/aug_gpt_15pct/stargraph|out/aug_gpt_33pct/stargraph"
+# File name: hyp_resample_percentage_treegraph
+python visualize_pair_accuracy.py "out/gpt_muon/treegraph|out/aug_gpt_06pct/treegraph|out/aug_gpt_15pct/treegraph|out/aug_gpt_33pct/treegraph"
+
+# hyperparam - vanilla gpt v.s. gpt under masking/sticky batch variations (with either and with both)
+# File name: hyp_masking_sticky_comb_stargraph
+python visualize_pair_accuracy.py "out/gpt_muon/stargraph|out/aug_gpt_mask_only/stargraph|out/aug_gpt_sticky_only/stargraph|out/aug_gpt_sticky_mask/stargraph"
+# File name: hyp_masking_sticky_comb_treegraph
+python visualize_pair_accuracy.py "out/gpt_muon/treegraph|out/aug_gpt_mask_only/treegraph|out/aug_gpt_sticky_only/treegraph|out/aug_gpt_sticky_mask/treegraph"

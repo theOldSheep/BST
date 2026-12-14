@@ -7,7 +7,7 @@ __pycache__/
 *.pkl
 *.pt
 *.pyc
-*.txt
+data/*/*.txt
 input.txt
 env/
 venv/ 
