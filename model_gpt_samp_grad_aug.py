@@ -53,8 +53,6 @@ class SampGradAugGPTConfig:
     n_fixed_embeddings: int = 16
     recurrent_fixed_features: bool = True
     mask_variants_per_sequence: int = 1
-    masked_inference_loss_flex_factor: float = 1.0
-    masked_inference_loss_flat_factor: float = 0.05
     sticky_batch_round_robin_versions: int = 16
     sticky_batch_size_batch_ratio: float = 0.25
 

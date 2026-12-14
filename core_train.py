@@ -147,12 +147,6 @@ def initialize_model(
             mask_variants_per_sequence=config.model.get(
                 "mask_variants_per_sequence", config_defaults.mask_variants_per_sequence
             ),
-            masked_inference_loss_flex_factor=config.model.get(
-                "masked_inference_loss_flex_factor", config_defaults.masked_inference_loss_flex_factor
-            ),
-            masked_inference_loss_flat_factor=config.model.get(
-                "masked_inference_loss_flat_factor", config_defaults.masked_inference_loss_flat_factor
-            ),
             sticky_batch_size_batch_ratio=config.model.get(
                 "sticky_batch_size_batch_ratio", config_defaults.sticky_batch_size_batch_ratio
             ),
