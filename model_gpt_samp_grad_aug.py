@@ -342,25 +342,32 @@ class SampleGradAugmentedTransformer(FusedCrossEntropyLoss, nn.Module):
         self.lm_head = nn.Linear(
             config.n_embd, config.vocab_size, bias=False, dtype=config.dtype
         )
-        self.masked_pred_head = self.lm_head
-        # self.masked_pred_head = nn.Linear(
-        #     config.n_embd, config.vocab_size, bias=False, dtype=config.dtype
-        # )
 
         self.apply(self._init_weights)
         if self.config.recurrent_fixed_features:
             nn.init.normal_(self.fixed_features_encode, mean=0.0, std=0.02)
             nn.init.normal_(self.fixed_features_inference, mean=0.0, std=0.02)
             nn.init.normal_(self.fixed_features_decode, mean=0.0, std=0.02)
-
-        self.has_sticky_batch = []
-        self.sticky_batch = []
-        self.sticky_batch_targets = []
-        for _ in range(self.config.sticky_batch_round_robin_versions):
-            self.has_sticky_batch.append(False)
-            self.sticky_batch.append(None)
-            self.sticky_batch_targets.append(None)
-        self.sticky_batch_round_robin_idx = 0
+        # Lazy-init at first forward specifying true batch size with grad accumulation
+        self.register_buffer("sticky_batch", torch.empty(0, dtype=torch.long), persistent=False)
+        self.register_buffer("sticky_batch_targets", torch.empty(0, dtype=torch.long), persistent=False)
+        self.register_buffer("sticky_round_robin_idx", torch.zeros((), dtype=torch.long), persistent=False)
+        self.register_buffer(
+            "sticky_initialized",
+            torch.zeros(config.sticky_batch_round_robin_versions, dtype=torch.bool),
+            persistent=False,
+        )
+    
+    def ensure_sticky_buffers(self, batch_size: int, seq_len: int, device: torch.device):
+        if self.sticky_batch.numel() == 0 and self.config.sticky_batch_size_batch_ratio > 0.0:
+            rounded_sticky_size = int(round(batch_size * self.config.sticky_batch_size_batch_ratio))
+            versions = self.config.sticky_batch_round_robin_versions
+            self.sticky_batch = torch.zeros(
+                (versions, rounded_sticky_size, seq_len), dtype=torch.long, device=device
+            )
+            self.sticky_batch_targets = torch.full(
+                (versions, rounded_sticky_size, seq_len), -100, dtype=torch.long, device=device
+            )
 
     @staticmethod
     def _init_weights(module: nn.Module):
@@ -445,7 +452,16 @@ class SampleGradAugmentedTransformer(FusedCrossEntropyLoss, nn.Module):
         targets: Optional[torch.Tensor] = None,
         return_accuracy: bool = False,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        """
+        During training time: input batch (B, T) raw tkn ids
+        (if masking enabled)        -> (B * variations, T) tkn ids with 1 mask per batch item
+        (if sticky batch enabled)   -> (B * variations + sticky, T) appended
+        Inference & Loss computation
+        (if sticky batch enabled) sample: (sticky, T) from masked as sticky
+        such sample will activate exactly once after round-robin count
+        """
         base_batch_size, seq_len = batch.shape
+        self.ensure_sticky_buffers(base_batch_size, seq_len, batch.device)
         is_inference = targets is None
         is_training = self.training and not torch.is_inference_mode_enabled() and not is_inference
         # For inference, just return
@@ -454,152 +470,85 @@ class SampleGradAugmentedTransformer(FusedCrossEntropyLoss, nn.Module):
             x = self._forward_blocks_before_head(batch)
             return self.lm_head(x)
 
-        # Sticky batch append
-        if self.has_sticky_batch[self.sticky_batch_round_robin_idx] and is_training:
-            batch_with_sticky = torch.concat( (batch, self.sticky_batch[self.sticky_batch_round_robin_idx]), dim=0)
-            targets_with_sticky = torch.concat( (targets, self.sticky_batch_targets[self.sticky_batch_round_robin_idx]), dim=0)
-            batch_size_with_sticky = batch_with_sticky.size(0)
-        else:
-            batch_with_sticky = batch
-            targets_with_sticky = targets
-            batch_size_with_sticky = base_batch_size
-        
         # The "with loss" forward pass for training
-        # Construction of original + masked_variants
         valid_mask = targets != -100
-        valid_mask_with_sticky = targets_with_sticky != -100
-        positional_sample_weight = torch.ones(
-            (batch_size_with_sticky * self.config.mask_variants_per_sequence, seq_len),
-            dtype=float,
-            device=batch.device
-        )
-        # Not to mask the last token which will always predict the boring EOS
-        positional_sample_weight[:, -1] = 0.0
-        # For each batch item and variant, randomly sample a swapping index
-        # (Batch * variant_index, 1) -> sampled replacement sequence pos index
-        masked_seq_indexes = torch.multinomial(
-            positional_sample_weight.float(),
-            num_samples=1, 
-            replacement=self.config.mask_variants_per_sequence >= seq_len - 1
-        )
-        masked_variants_batch_indices = torch.arange(batch_size_with_sticky * self.config.mask_variants_per_sequence, device=batch.device)
-        repeated_batch = batch_with_sticky.repeat(self.config.mask_variants_per_sequence, 1)
-        masked_batch = repeated_batch.clone()
-        masked_batch[masked_variants_batch_indices, masked_seq_indexes.squeeze()] = self.config.vocab_size
-        batch_aug = torch.concat( (batch_with_sticky, masked_batch) )
+        should_use_masking = self.config.mask_variants_per_sequence > 0 and is_training
+        if should_use_masking:
+            # Construction of masked variants
+            positional_sample_weight = torch.ones(
+                (base_batch_size, seq_len),
+                dtype=float,
+                device=batch.device
+            )
+            # Not to mask the last token which will always predict the boring EOS
+            positional_sample_weight[:, -1] = 0.0
+            # For each batch item and variant, randomly sample a swapping index
+            # (Batch * variant_index, 1) -> sampled replacement sequence pos index
+            masked_seq_indexes = torch.multinomial(
+                positional_sample_weight.float(),
+                num_samples=self.config.mask_variants_per_sequence, 
+                replacement=self.config.mask_variants_per_sequence >= seq_len - 1
+            )
+            masked_variants_batch_indices = torch.arange(base_batch_size * self.config.mask_variants_per_sequence, device=batch.device)
+            repeated_batch = batch.repeat(self.config.mask_variants_per_sequence, 1)
+            masked_batch = repeated_batch.clone()
+            masked_batch[masked_variants_batch_indices, masked_seq_indexes.squeeze()] = self.config.vocab_size
+            batch_with_mask = masked_batch
+            targets_with_mask = targets.repeat(self.config.mask_variants_per_sequence, 1)
+        else:
+            # No mask variants - use original to train
+            batch_with_mask = batch
+            targets_with_mask = targets
+        batch_size_after_mask = batch_with_mask.size(0)
+
+        # Sticky batch append
+        if self.sticky_initialized[self.sticky_round_robin_idx] and is_training:
+            current_sticky = self.sticky_batch[self.sticky_round_robin_idx]
+            current_targets = self.sticky_batch_targets[self.sticky_round_robin_idx]
+            
+            batch_with_sticky = torch.cat((batch_with_mask, current_sticky), dim=0)
+            targets_with_sticky = torch.cat((targets_with_mask, current_targets), dim=0)
+        else:
+            batch_with_sticky = batch_with_mask
+            targets_with_sticky = targets_with_mask
+        batch_size_with_sticky = batch_with_sticky.size(0)
+        
         # Forward call
-        x_aug: torch.Tensor = self._forward_blocks_before_head(batch_aug)
-        x_unmasked = x_aug[:batch_size_with_sticky, :, :]
-        x_masked = x_aug[batch_size_with_sticky:, :, :]
+        x_with_sticky: torch.Tensor = self._forward_blocks_before_head(batch_with_sticky)
 
         # Gather accuracy metrics and compute the masked loss factors
         with torch.no_grad():
-            # Targets for the recovery & next pred
-            seq_positions = torch.arange(seq_len, device=batch.device)
-            after_fault_mask = seq_positions >= masked_seq_indexes
-            swapped_original_tokens = torch.gather(
-                repeated_batch, dim=1, index=masked_seq_indexes)  # (B * n_variants, 1)
-            masked_pred_targets = targets_with_sticky.repeat(self.config.mask_variants_per_sequence, 1)
-
             # Next prediction relative weights
-            seq_positions = torch.arange(seq_len, device=batch.device).unsqueeze(0)
-            original_pred_logits = self.lm_head(x_unmasked)  # (Batch, Seq_len, Vocab_size)
-            mask_pred_logits = self.masked_pred_head(x_masked) # (Batch * n_variants, Seq_len, Vocab_size)
-            original_pred_probs = torch.softmax(original_pred_logits, dim=-1)
-            mask_pred_prob = torch.softmax(mask_pred_logits, dim=-1)
-            accuracy = original_pred_logits[:base_batch_size, :, :].argmax(dim=-1) == targets
+            batch_pred_logits = self.lm_head(x_with_sticky) # (Batch * [1 or n_variants], Seq_len, Vocab_size)
+            batch_pred_prob = torch.softmax(batch_pred_logits, dim=-1)
+            accuracy = batch_pred_logits[:base_batch_size, :, :].argmax(dim=-1) == targets_with_sticky[:base_batch_size, :]
             accuracy.masked_fill_(~valid_mask, False) # This returned for monitoring
-            safe_targets = targets_with_sticky.clamp(min=0) # Prevent neg mask crash gather
-            original_target_probs = torch.gather(
-                original_pred_probs, dim=-1, index=safe_targets.unsqueeze(-1)
-            ).squeeze(-1) # (B, T)
-            masked_target_prob = torch.gather(
-                mask_pred_prob, 
+            safe_targets = targets_with_mask.clone().clamp(min=0) # Prevent neg mask crash gather
+            full_batch_target_prob = torch.gather(
+                batch_pred_prob, 
                 dim=-1, 
-                index=safe_targets.repeat(self.config.mask_variants_per_sequence, 1).unsqueeze(-1)
-            ).squeeze(-1) # (B * n_variants, T)
-            sampled_mask_original_probs = original_target_probs.repeat(self.config.mask_variants_per_sequence, 1)[
-                masked_variants_batch_indices % batch_size_with_sticky, masked_seq_indexes.squeeze()
-            ].unsqueeze(-1) # (B * n_variants, 1)
+                index=safe_targets.unsqueeze(-1)
+            ).squeeze(-1) # (B * [1 or n_variants] + Aug, T)
+            original_batch_size_target_prob = full_batch_target_prob[
+                :batch_size_after_mask, :] # (B * [1 or n_variants], T)
 
-            # Original batch weight
-            original_batch_loss_wt = torch.ones(
-                (batch_size_with_sticky, seq_len), 
-                dtype=torch.float32, 
-                device=batch.device
-            )
-            # Masked batch weight
-            masked_pred_prob_diff = (original_target_probs.repeat(self.config.mask_variants_per_sequence, 1) - masked_target_prob).float()
-            masked_pred_prob_wrong = (1 - masked_target_prob).float()
-            masked_batch_loss_wt = (
-                masked_pred_prob_diff.clamp(min=1e-9) + masked_pred_prob_wrong
-            ).clamp(min=self.config.masked_inference_loss_flat_factor)
-            masked_batch_loss_wt *= self.config.masked_inference_loss_flex_factor
-            # (V+1, B, T)
-            original_batch_loss_wt /= original_batch_loss_wt.sum()
-            masked_batch_loss_wt /= masked_batch_loss_wt.sum()
-            # TODO: delete?
-            # concat_loss_wt = torch.concat( 
-            #     (original_batch_loss_wt, masked_batch_loss_wt),
-            #     dim=0
-            # ).masked_fill_(
-            #     ~(valid_mask_with_sticky).repeat(self.config.mask_variants_per_sequence + 1, 1), 
-            #     0
-            # ).view(-1, sticky_batch_size, seq_len)
-            # # per_token_wt_sum = concat_loss_wt.sum(dim=0, keepdim=True)
-            # # concat_loss_wt /= per_token_wt_sum
-            # concat_loss_wt /= concat_loss_wt.sum()
-            # original_batch_loss_wt = concat_loss_wt[:1, :, :].view(-1, seq_len)
-            # masked_batch_loss_wt = concat_loss_wt[1:, :, :].view(-1, seq_len)
-            
-        loss_norm = 0
-        # Raw batch for train & eval - CE loss for token ID
         loss = self.cross_entropy_loss(
-            x_unmasked, 
+            x_with_sticky, 
             self.lm_head, 
             targets_with_sticky,
-            # item_weight=original_batch_loss_wt,
-            # item_weight_nonorm=False
         )
-        loss_norm += 1
-        if is_training and self.config.mask_variants_per_sequence > 0:
-            # Masked batch for training only - CE loss for masked prediction
-            # # TODO - what if only masked loss?
-            # loss = loss + self.config.mask_variants_per_sequence * (
-            #     self.cross_entropy_loss(
-            #         x_masked, 
-            #         self.masked_pred_head, 
-            #         masked_pred_targets,
-            #         # item_weight=masked_batch_loss_wt,
-            #         # item_weight_nonorm=False
-            #     )
-            # )
-            # loss_norm += self.config.mask_variants_per_sequence
-            loss = self.config.mask_variants_per_sequence * (
-                self.cross_entropy_loss(
-                    x_masked, 
-                    self.masked_pred_head, 
-                    masked_pred_targets,
-                    # item_weight=masked_batch_loss_wt,
-                    # item_weight_nonorm=False
-                )
-            )
-            loss_norm = self.config.mask_variants_per_sequence
-        loss /= loss_norm
 
         # import random
         # if random.randint(0, 50) == 1:
-        #     if self.has_sticky_batch[self.sticky_batch_round_robin_idx]:
-        #         print("sticky pool size", self.sticky_batch[self.sticky_batch_round_robin_idx].shape, self.sticky_batch[0])
+        #     if self.sticky_initialized[self.sticky_round_robin_idx]:
+        #         print("sticky pool size", self.sticky_batch[self.sticky_round_robin_idx].shape, self.sticky_batch[0])
         #     print("batch (with sticky)", batch_with_sticky.shape, batch_with_sticky[0])
-        #     print("masked sub-batch", masked_batch.shape, masked_batch[0])
+        #     if should_use_masking:
+        #         print("masked sub-batch", masked_batch.shape, masked_batch[0])
+        #     print("full_batch_target_prob", full_batch_target_prob.shape, full_batch_target_prob[0])
+        #     print("original_batch_size_target_prob", original_batch_size_target_prob.shape, original_batch_size_target_prob[0])
         #     print("tgt (with sticky)", targets_with_sticky.shape, targets_with_sticky[0])
-        #     # print("replaced tgt", masked_pred_targets.shape, masked_pred_targets[0])
-        #     print("original_target_probs", original_target_probs.shape, original_target_probs[0])
-        #     print("masked_target_prob", masked_target_prob.shape, masked_target_prob[0])
-        #     print("masked_pred_prob_diff", masked_pred_prob_diff.shape, masked_pred_prob_diff[0])
-        #     print("original batch pred weight", original_batch_loss_wt[0])
-        #     print("replaced masked pred weight", masked_batch_loss_wt[0])
+        #     print("original_batch_size_target_prob", original_batch_size_target_prob.shape, original_batch_size_target_prob[0])
 
         if is_training and self.config.sticky_batch_size_batch_ratio > 0.0:
             with torch.no_grad():
@@ -607,11 +556,8 @@ class SampleGradAugmentedTransformer(FusedCrossEntropyLoss, nn.Module):
                     base_batch_size * self.config.sticky_batch_size_batch_ratio))
                 # Compute each item's prediction prob
                 # (P, T) for seq/tgt, (P,) for prob where P may < pool limit during start
-                self.sticky_batch[self.sticky_batch_round_robin_idx] = batch
-                self.sticky_batch_targets[self.sticky_batch_round_robin_idx] = targets
-                if self.sticky_batch[self.sticky_batch_round_robin_idx].size(0) > rounded_sticky_size:
-                    last_original_batch_probs = original_target_probs[:base_batch_size, :]
-                    last_original_batch_probs = last_original_batch_probs.masked_fill_(~valid_mask, 1.0)
+                if batch.size(0) > rounded_sticky_size:
+                    last_original_batch_probs = original_batch_size_target_prob.masked_fill_(~valid_mask, 1.0)
                     last_original_batch_probs = torch.log( last_original_batch_probs.clamp(min=1e-9) )
                     last_original_batch_probs = last_original_batch_probs.sum(dim=-1)
                     sticky_batch_sample_wts_pre_exp = -last_original_batch_probs
@@ -624,21 +570,16 @@ class SampleGradAugmentedTransformer(FusedCrossEntropyLoss, nn.Module):
                         sticky_batch_sample_wts,
                         num_samples=rounded_sticky_size,
                     )
-                    self.sticky_batch[self.sticky_batch_round_robin_idx] = (
-                        self.sticky_batch
-                            [self.sticky_batch_round_robin_idx]
-                            [last_full_batch_probs_least_indexes, :]
+                    sampled_batch = batch_with_mask[last_full_batch_probs_least_indexes]
+                    sampled_targets = targets_with_mask[last_full_batch_probs_least_indexes]
+                    # In-place copy into buffer slot
+                    self.sticky_batch[self.sticky_round_robin_idx].copy_(sampled_batch)
+                    self.sticky_batch_targets[self.sticky_round_robin_idx].copy_(sampled_targets)
+                    self.sticky_initialized[self.sticky_round_robin_idx].fill_(True)
+                    # In-place increment of round-robin index
+                    self.sticky_round_robin_idx.add_(1).remainder_(
+                        self.config.sticky_batch_round_robin_versions
                     )
-                    self.sticky_batch_targets[self.sticky_batch_round_robin_idx] = (
-                        self.sticky_batch_targets
-                            [self.sticky_batch_round_robin_idx]
-                            [last_full_batch_probs_least_indexes, :]
-                    )
-                self.has_sticky_batch[self.sticky_batch_round_robin_idx] = True
-                self.sticky_batch_round_robin_idx = (
-                    (self.sticky_batch_round_robin_idx + 1) 
-                    % self.config.sticky_batch_round_robin_versions
-                )
 
         if return_accuracy:
             return loss, accuracy
