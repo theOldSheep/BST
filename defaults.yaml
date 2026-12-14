@@ -118,7 +118,7 @@ model:
   sticky_batch_size_batch_ratio: 0.5
   # The round-robin versions of sticky batch; this many sticky batches are saved
   # Recorded sticky batches will play after this number of batches 
-  sticky_batch_round_robin_versions: 24
+  sticky_batch_round_robin_versions: 64
 
   # GPT specific options
   # "next_token" or "fim"

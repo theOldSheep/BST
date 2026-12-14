@@ -1,0 +1,67 @@
+use_bst: false
+
+trainer:
+  train_batches: 20000
+  val_batches: 200
+  val_only: false
+  log_interval: 1
+  val_interval: 5000
+  out_dir: out/aug_gpt_mask_only
+  init_from: scratch
+  log_to_file: true
+  log_to_wandb: false
+  wandb_project: ""
+  compile: true
+
+data:
+  dataset: stargraph
+  effective_batch_size: 128
+  gradient_accum_steps: 1
+  pair_accum_steps: 1
+  goal_range: [25, 75]
+  num_workers: 0
+  stargraph_data_path: "data/stargraph/graph_5_5_sample_1000000.txt"
+  stargraph_max_nodes: 50
+
+model:
+  architecture: augmented
+  n_layer: 8
+  n_head: 4
+  n_embd: 256
+  dtype: float32
+  dropout: 0.0
+  bias: false
+  vocab_size: 0 #will be overwritten by datamodule
+  block_size: 512
+  context_length: 0
+  gpt_mode: next_token
+  # Augmented transformer options
+  feature_selection_layers: 0
+  feature_selection_heads: 4
+  feature_selection_backward_distance: 5
+  # Inference layers options
+  last_inference_layer: 7
+  rope_enabled_for_inference: true
+  recurrent_inference: false
+  n_fixed_embeddings: 0
+  recurrent_fixed_features: false
+  mask_variants_per_sequence: 1
+  masked_inference_loss_flex_factor: 1.0
+  masked_inference_loss_flat_factor: 0.05
+  sticky_batch_size_batch_ratio: 0.0
+  sticky_batch_round_robin_versions: 60
+
+optimizer:
+  learning_rate: 3e-4
+  weight_decay: 0.01
+  beta1: 0.9
+  beta2: 0.95
+  use_muon: true
+  muon_momentum: 0.95
+  grad_clip: null
+
+lr_scheduler:
+  decay_lr: false
+  warmup_iters: 500
+  lr_decay_iters: 600000
+  min_lr: 1e-5
