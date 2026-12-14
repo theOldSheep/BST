@@ -48,7 +48,7 @@ def do_train(
             CSVLogger(
                 root_dir=config.trainer.out_dir,
                 name=experiment_name,
-                flush_logs_every_n_steps=1,
+                flush_logs_every_n_steps=500,
             )
         )
     if config.trainer.log_to_wandb:
@@ -159,6 +159,10 @@ def do_train(
 
     # Start training
     trainer.train(datamodule)
+
+    # Flush any remaining buffered logs to disk
+    for logger in fabric.loggers:
+        logger.finalize("success")
 
 
 if __name__ == "__main__":
