@@ -1,0 +1,311 @@
+\documentclass[conference]{IEEEtran}
+
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{multirow}
+\usepackage{url}
+\usepackage{cite}
+
+\begin{document}
+
+\title{Comparing Belief State Transformers and Augmentation Strategies on Stargraph and Treegraph}
+
+\author{
+\IEEEauthorblockN{Mengyang Liu (1757783)}
+\IEEEauthorblockA{University of Alberta, Edmonton, AB, Canada\\
+CMPUT 466 Course Project \\
+Email: mengyan4@ualberta.ca}
+}
+
+\maketitle
+
+\begin{abstract}
+We study multi-step lookahead reasoning in small Transformers ($8$ layers, $4$ heads, $256$ embedding size, batch size $128$) on two $1\text{M}$-sample synthetic graph pathfinding datasets ($800\text{k}/100\text{k}/100\text{k}$ train/val/test): the standard $G(5,5)$ stargraph and a new variable-difficulty \emph{treegraph} benchmark. Prior work on Belief State Transformers (BST) and masked training focuses on final accuracy and hides BST's slow training ($\approx 5\times$ longer step time and $14.26\text{M}$ vs.\ $6.06\text{M}$ parameters). We add step-level token-wise accuracy logging, compare AdamW against the Muon optimizer, and evaluate token masking alongside an importance-weighted \emph{sticky-batch} resampling method. On both datasets, Muon stabilizes BST and speeds up GPT, while sticky-batch sampling alone gives the best trade-off: it runs at standard GPT step speed ($\approx 0.11$--$0.14\text{ s/step}$) and reaches $99\%$ training accuracy in $6{,}974$ steps on stargraph ($2.0\times$ fewer steps than Muon GPT) and $12{,}496$ steps on treegraph ($99.66\%$ test accuracy).
+\end{abstract}
+
+
+
+\section{Introduction}
+
+Synthetic graph pathfinding tasks such as stargraph~\cite{bachmann2024pitfalls} are minimal logical inference benchmarks. Because the task is simple and generated synthetically, we can iterate quickly on small proof-of-concept models without natural language noise. Stargraph is useful because standard autoregressive next-token prediction struggles to converge on the first hop after the source node: picking the right branch requires looking ahead to the goal rather than greedy local matching.
+
+However, in stargraph $G(5,5)$, all examples are isomorphic up to node IDs and edge order. Real-world reasoning tasks do not have uniform difficulty. To test convergence on mixed-difficulty data, we introduce the \emph{treegraph} dataset, which keeps the same node count, candidate node pool, and path length as stargraph, but replaces the star with a random spanning tree. Depending on the degrees of nodes along the target path, a treegraph instance can be as easy as a degree-2 chain or much harder than stargraph when path nodes have high degrees and many dead-end branches. This creates a roughly normal distribution of difficulty with hard long-tailed cases.
+
+Existing work on the Belief State Transformer (BST)~\cite{hu2025bst} mainly reports final model accuracy. As our training curves show, this hides two practical issues: BST is slow to converge in wall-clock time and takes roughly $5\times$ longer per step than GPT due to its dual encoders ($2\times$ backbone parameters) and pairwise head.
+
+In this project, we start from the BST codebase\footnote{Based on \url{https://github.com/edwardshu/bst}.} and make the following changes:
+\begin{itemize}
+    \item \textbf{Smaller models for 6\,GB VRAM:} We switch from the repo's $6\text{L}/8\text{H}/768\text{d}$ (batch $256$) setup to a deeper, narrower $8\text{L}/4\text{H}/256\text{d}$ model (batch $128$), which fits on a $6\text{ GB}$ GPU and converges faster.
+    \item \textbf{Logging, splitting, and optimizers:} We split the data into train/val/test ($800\text{k}/100\text{k}/100\text{k}$), log per-step token accuracies to CSV alongside validation and test checkpoints, and add a config toggle for AdamW vs.\ Muon~\cite{jordan2024muon}.
+    \item \textbf{Treegraph and augmentation:} We add treegraph generation and implement \texttt{SampleGradAugmentedTransformer}, combining single-token masking and importance-weighted sticky-batch resampling.
+\end{itemize}
+Our experiments show that small models easily solve both tasks, and sticky-batch sampling converges fastest on both stargraph and treegraph at GPT-level speed.
+
+
+
+\section{Problem Formulation and Datasets}
+
+\subsection{Input, Output, and Tokenization}
+Given a graph of $21$ nodes and $20$ edges with a source $s$ and goal $g$, the model must output the $5$-node path from $s$ to $g$. Node IDs are sampled from $0$--$49$. Each example is serialized as \texttt{u1,v1|...|u20,v20/s,g=n1,n2,n3,n4,n5}.
+
+Commas are dropped by the tokenizer, leaving integer node tokens $0$--$49$ plus special tokens for \texttt{|}, \texttt{=}, \texttt{/}, padding \texttt{\$}, EOS, and one reserved ID ($\text{vocab\_size}=56$; $57$ embeddings in the masked model for \texttt{[MASK]}). Every sequence has length $69$: indices $0$--$58$ list the $20$ edges, $59$--$62$ encode \texttt{/s,g=} (context length $62$), $63$--$67$ are the $5$ path nodes ($n_1=s$ through $n_5=g$), and $68$ is EOS. Target position $63$ ($s$) is a trivial copy, while position $64$ (the first hop $n_2$) is the main lookahead bottleneck.
+
+\subsection{Stargraph vs.\ Treegraph}
+Table~\ref{tab:datasets} compares the two datasets. Both use $1{,}000{,}000$ samples, split deterministically (seed $42$) into $800{,}000$ train, $100{,}000$ validation, and $100{,}000$ test examples. Validation during training checks $200$ samples per interval, and final test evaluation runs on all $100{,}000$ test samples.
+
+\begin{table}[t]
+\centering
+\caption{Stargraph vs.\ Treegraph Dataset Settings}
+\label{tab:datasets}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lcc@{}}
+\toprule
+\textbf{Setting} & \textbf{Stargraph $G(5,5)$} & \textbf{Treegraph} \\
+\midrule
+Candidate nodes / graph nodes & $50$ / $21$ & $50$ / $21$ \\
+Edges / target path length & $20$ / $5$ & $20$ / $5$ \\
+Context length / block size & $62$ / $69$ & $62$ / $69$ \\
+Graph shape & Fixed $5$-arm star & Random spanning tree \\
+Edge orientation & Outward from $s$ & $50\%$ randomly flipped \\
+Path node degrees & Fixed ($d(s)=5$) & Variable (near-normal tail) \\
+Split (train / val / test) & \multicolumn{2}{c}{$800{,}000$ / $100{,}000$ / $100{,}000$} \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\begin{itemize}
+    \item \textbf{Stargraph $G(5,5)$:} $5$ arms of length $5$ from $s$, with shuffled outward edges. Since $s$ always has degree $5$, guessing at position $64$ yields a $20\%$ plateau until lookahead is learned.
+    \item \textbf{Treegraph:} Built by joining random node pairs with Disjoint-Set Union until a $21$-node tree forms (avoiding insertion-order degree bias). We then sample random $(s,g)$ pairs via DFS until finding a path of length $\ge 5$, clip a random $5$-node subpath, shuffle the edges, and flip each edge's direction with $50\%$ probability. This varies path difficulty while holding graph size and path length fixed.
+\end{itemize}
+
+
+
+\section{Method}
+
+\subsection{Model Architecture and Scaling}
+All models use pre-norm RoPE Transformer blocks~\cite{su2024roformer} with RMSNorm and SwiGLU MLPs~\cite{shazeer2020glu} (hidden width $640$ for $d=256$). Instead of the original $6\text{L}/8\text{H}/768\text{d}$ config at batch size $256$, we use $8$ layers, $4$ heads, $d=256$, and effective batch size $128$ in \texttt{float32} with \texttt{torch.compile}. Multi-hop graph traversal benefits more from depth than wide embeddings, and this setup fits our $6\text{ GB}$ GPU while converging faster. Total parameter counts are $6{,}062{,}336$ for GPT, $6{,}062{,}592$ for \texttt{SampleGradAugmentedModel} (one extra \texttt{[MASK]} embedding), and $14{,}259{,}200$ for BST.
+
+\subsection{Baselines and Optimizers}
+\subsubsection{GPT}
+Standard causal next-token cross-entropy across all positions $1$--$68$. We keep the loss on the graph-prefix edges ($<62$) instead of masking them out because supervising edges provides useful gradient signal for learning the graph structure, consistent with~\cite{frydenlund2024mystery}.
+
+\subsubsection{Belief State Transformer (BST)}
+BST~\cite{hu2025bst} runs two separate $8$-layer encoders (forward and backward) and feeds concatenated hidden states $[F(x_{\le t}); B(x_{\ge t+k})]$ into a SwiGLU \texttt{TextHead} to predict $x_{t+1}$ and $x_{t+k-1}$ for all pairs $t \ge 62$ with gap $k \ge 2$ (\texttt{bst\_pair\_minimum\_gap=2}). Because $k \ge 2$ skips $(67, 68)$, BST does not evaluate EOS position $68$ in its pairwise accuracy. Running two encoders and looping over pairs per sequence makes BST $\approx 5\times$ slower per step.
+
+\subsubsection{AdamW vs.\ Muon}
+We test standard AdamW ($\text{lr}=3\times 10^{-4}$, $\beta_1=0.9$, $\beta_2=0.95$, $\text{wd}=0.01$) against AdamW+Muon~\cite{jordan2024muon}, where \texttt{torch.optim.Muon} (momentum $0.95$, \texttt{match\_rms\_adamw}) updates all $2\text{D}$ hidden linear weights while AdamW updates $1\text{D}$ norms, embeddings, and \texttt{lm\_head}.
+
+\subsection{Sticky-Batch Sampling}
+The formulation of sticky-batch sampling is inspired by the treegraph dataset we introduced. In treegraph, hard high-degree problems sit in the tail, appear infrequently, and are the cases the model struggles with most. Showing the model more of these hard cases keeps it from overfitting to easy patterns.
+
+The sticky-batch sampling is built upon the assumption that model performance follows roughly a normal distribution $\propto \exp(-\frac{1}{2}((x-\mu)/\sigma)^2)$, reflected in the model's posterior likelihood $p(x; w) = \prod_{t} P(x_t \mid x_{<t}; w)$.
+
+Then, the model's log-likelihood $\log p(x; w) = \sum_{t} \log P(x_t \mid x_{<t}; w)$ tracks this log-density. Flipping the sign to $\exp(+\frac{1}{2}((x-\mu)/\sigma)^2)$ cancels the rarity of tail examples. Using the negative log-likelihood $s_i = -\log p(x_i; w)$ for each sample $i$ in batch $\mathcal{B}$, we sample the sticky batch via multinomial weights:
+\begin{equation}
+w_i = \exp\!\left(s_i - \max_{j \in \mathcal{B}} s_j\right),
+\end{equation}
+where subtracting the max prevents overflow (this corresponds to inverse-probability importance sampling $w_i \propto 1/p(x_i; w)$).
+
+Two engineering choices are included in the implementation:
+\begin{enumerate}
+    \item \textbf{Round-robin delay ($V$):} Replaying sticky samples immediately at the next step might cause local overfitting to those few examples. We store sticky samples in a $V$-slot ring buffer so each sampled sticky batch is replayed once after $V$ steps.
+    \item \textbf{Fixed effective batch size ($128$):} Rather than adding sticky samples on top of $128$ new samples, we keep $B_{\text{new}} + B_{\text{sticky}} = 128$ fixed (e.g., $120+8$ for ratio $0.066667$, $111+17$ for $0.153153$, $96+32$ for $0.333333$). Although this slows down how fast the model sees fresh data, it controls total batch size to align with the power-of-2 best practice.
+\end{enumerate}
+
+\textbf{Alternatives considered:} Hand-crafting a difficulty metric (like node degree) needs domain knowledge and does not generalize to other ML tasks. Scoring difficulty with a fixed earlier checkpoint creates a static weighting that the new model can overfit to, whereas using the active model's own likelihood adapts as training progresses.
+
+\subsection{Token Masking}
+Following~\cite{frydenlund2024mystery}, we optionally replace $1$ random token per sequence (excluding the last input index) with \texttt{[MASK]} (\texttt{mask\_variants\_per\_sequence=1}), which acts like $O(T)$ virtual data augmentation. However, masking an edge that lies on the target path makes the answer unrecoverable, inflating $-\log p(x; w)$ regardless of true graph difficulty and breaking the normality assumption for sticky-batch sampling.
+
+\subsection{Evaluation Metric and Logging}
+We measure per-position next-token accuracy on the target path (especially the first hop at position $64$) and mean accuracy across target positions, plus median true-token probability during eval/test.
+
+\textbf{Alternatives considered:} Running a small eval subset every few steps slows training if done separately, or risks validation leakage if concatenated into training batches. Logging exact forward training accuracy every step to CSV and overlaying $200$-sample validation checkpoints plus a final $100\text{k}$ test run avoids both issues.
+
+
+
+\section{Experiments and Results}
+
+\subsection{Setup}
+All runs train from scratch for $20{,}000$ steps at batch size $128$, constant $\text{lr}=3\times 10^{-4}$, $\text{wd}=0.01$, and \texttt{float32} ($100$ warmup steps for GPT/BST; $500$ for augmented runs). Table~\ref{tab:model_specs} lists model sizes and approximate wall-clock step times measured between saved eval checkpoints. All graph accuracy metrics are smoothed with a $25$-step moving average.
+
+\begin{table}[t]
+\centering
+\caption{Model Sizes and Approximate Step Latency}
+\label{tab:model_specs}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+\textbf{Model} & \textbf{Layers/Heads/Dim} & \textbf{Total Params} & \textbf{Non-Emb Params} & \textbf{Step Time (ms)$^*$} \\
+\midrule
+GPT (AdamW) & 8L / 4H / 256d & $6{,}062{,}336$ & $6{,}048{,}000$ & $86.0$ \\
+GPT (Muon) & 8L / 4H / 256d & $6{,}062{,}336$ & $6{,}048{,}000$ & $135.5$--$136.1$ \\
+BST (AdamW) & $2\times$8L + TextHead & $14{,}259{,}200$ & $14{,}244{,}864$ & $729.9$ \\
+BST (Muon) & $2\times$8L + TextHead & $14{,}259{,}200$ & $14{,}244{,}864$ & $699.3$--$739.9$ \\
+AugGPT (Sticky) & 8L / 4H / 256d & $6{,}062{,}592$ & $6{,}048{,}000$ & $110.2$--$142.0$ \\
+AugGPT (Mask) & 8L / 4H / 256d & $6{,}062{,}592$ & $6{,}048{,}000$ & $120.4$ \\
+AugGPT (Sticky+Mask) & 8L / 4H / 256d & $6{,}062{,}592$ & $6{,}048{,}000$ & $110.9$ \\
+\bottomrule
+\multicolumn{5}{l}{\footnotesize $^*$Elapsed time between first and step-20k eval files divided by steps (includes eval overhead).}
+\end{tabular}%
+}
+\end{table}
+
+\subsection{GPT vs.\ BST under AdamW and Muon (Stargraph)}
+Fig.~\ref{fig:adamw_muon} and Table~\ref{tab:adamw_muon} show the optimizer comparison on stargraph. With AdamW, BST stalls on the first hop ($84.1\%$ val at step $20\text{k}$; $19.61\%$ hop-1 test accuracy), whereas compact GPT converges cleanly ($99.88\%$ test accuracy). Switching to Muon fixes BST ($100\%$ val at step $20\text{k}$; $99.81\%$ hop-1 test accuracy) and speeds up GPT ($15{,}557 \to 14{,}164$ steps to $99\%$). While Muon BST reaches $99\%$ in slightly fewer steps than Muon GPT ($11{,}923$ vs.\ $14{,}164$), each BST step takes $\sim 5.4\times$ longer ($739.9$ vs.\ $135.5\text{ ms}$), so GPT is much faster overall.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{media/comp_gpt_bst_adamw_muon_stargraph.png}
+\caption{GPT vs.\ BST under AdamW and Muon on $G(5,5)$ stargraph.}
+\label{fig:adamw_muon}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\caption{GPT vs.\ BST Optimizer Results on Stargraph}
+\label{tab:adamw_muon}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+\textbf{Model} & \textbf{Step $\ge 90\%$} & \textbf{Step $\ge 95\%$} & \textbf{Step $\ge 99\%$} & \textbf{Hop-1 $\ge 95\%$} & \textbf{Val@20k} & \textbf{Test Mean (Hop-1)} \\
+\midrule
+GPT (AdamW) & $14{,}462$ & $14{,}514$ & $15{,}557$ & $15{,}796$ & $0.9992$ & $0.9988$ ($0.9933$) \\
+GPT (Muon) & $12{,}139$ & $12{,}500$ & $14{,}164$ & $14{,}350$ & $0.9942$ & --- \\
+BST (AdamW) & --- & --- & --- & --- & $0.8410$ & $0.6993^*$ ($0.1961$) \\
+BST (Muon) & $11{,}462$ & $11{,}791$ & $11{,}923$ & $11{,}887$ & $1.0000$ & $0.8330^*$ ($0.9981$) \\
+\bottomrule
+\multicolumn{7}{l}{\footnotesize $^*$Test script averages positions $63$--$68$, where pos $68$ (EOS) is $0.0$ for BST.}
+\end{tabular}%
+}
+\end{table}
+
+\subsection{Sticky-Batch Hyperparameter Tuning}
+We tune sticky-batch parameters using Muon in two steps: first testing round-robin interval $V \in \{4, 12, 30, 60\}$ at batch split $111+17$ (Fig.~\ref{fig:robin}), then testing sticky ratio ($120+8$, $111+17$, $96+32$) at $V=60$ (Fig.~\ref{fig:ratio}). Results are in Table~\ref{tab:hyperparams}.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.49\textwidth]{media/hyp_robin_count_stargraph.png}\hfill
+\includegraphics[width=0.49\textwidth]{media/hyp_robin_count_treegraph.png}
+\caption{Round-robin interval $V$ sweep on stargraph (left) and treegraph (right). Blue line corresponds to GPT (Muon) baseline.}
+\label{fig:robin}
+\end{figure*}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.49\textwidth]{media/hyp_resample_percentage_stargraph.png}\hfill
+\includegraphics[width=0.49\textwidth]{media/hyp_resample_percentage_treegraph.png}
+\caption{Sticky-batch ratio sweep at $V=60$ on stargraph (left) and treegraph (right). Blue line corresponds to GPT (Muon) baseline.}
+\label{fig:ratio}
+\end{figure*}
+
+\begin{table}[t]
+\centering
+\caption{Sticky-Batch Hyperparameter Sweep Results}
+\label{tab:hyperparams}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}llccccc@{}}
+\toprule
+\textbf{Dataset} & \textbf{Run ($V$, $B_{\text{new}}+B_{\text{sticky}}$)} & \textbf{Step $\ge 90\%$} & \textbf{Step $\ge 95\%$} & \textbf{Step $\ge 99\%$} & \textbf{Hop-1 $\ge 95\%$} & \textbf{Final Hop-1} \\
+\midrule
+\multirow{6}{*}{Stargraph} & \texttt{1robin} ($V=4$, $111+17$) & $5{,}410$ & $6{,}007$ & $7{,}226$ & $7{,}469$ & $0.9939$ \\
+ & \texttt{12robin} ($V=12$, $111+17$) & $5{,}208$ & $5{,}892$ & $7{,}226$ & $7{,}343$ & $0.9939$ \\
+ & \texttt{30robin} ($V=30$, $111+17$) & $8{,}665$ & $9{,}333$ & $10{,}729$ & $11{,}257$ & $0.9877$ \\
+ & \texttt{60robin}/\texttt{15pct} ($V=60$, $111+17$) & $5{,}337$ & $6{,}050$ & $7{,}543$ & $7{,}792$ & $0.9910$ \\
+ & \texttt{06pct}/\texttt{sticky\_only} ($V=60$, $120+8$) & $5{,}300$ & $\mathbf{5{,}863}$ & $\mathbf{6{,}974}$ & $\mathbf{7{,}136}$ & $0.9917$ \\
+ & \texttt{33pct} ($V=60$, $96+32$) & $7{,}200$ & $8{,}167$ & $9{,}210$ & $9{,}352$ & $0.9937$ \\
+\midrule
+\multirow{6}{*}{Treegraph} & \texttt{1robin} ($V=4$, $111+17$) & $3{,}101$ & $7{,}498$ & $13{,}278$ & $13{,}536$ & $0.9827$ \\
+ & \texttt{12robin} ($V=12$, $111+17$) & $2{,}950$ & $7{,}254$ & $13{,}694$ & $13{,}741$ & $0.9795$ \\
+ & \texttt{30robin} ($V=30$, $111+17$) & $2{,}843$ & $6{,}995$ & $12{,}833$ & $13{,}036$ & $0.9813$ \\
+ & \texttt{60robin}/\texttt{15pct} ($V=60$, $111+17$) & $2{,}808$ & $6{,}715$ & $12{,}885$ & $12{,}901$ & $\mathbf{0.9881}$ \\
+ & \texttt{06pct}/\texttt{sticky\_only} ($V=60$, $120+8$) & $\mathbf{2{,}692}$ & $\mathbf{6{,}500}$ & $\mathbf{12{,}496}$ & $\mathbf{12{,}746}$ & $0.9850$ \\
+ & \texttt{33pct} ($V=60$, $96+32$) & $2{,}928$ & $7{,}495$ & $14{,}100$ & $14{,}313$ & $0.9750$ \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+Neither hyperparameter is overly sensitive: all variants beat vanilla Muon GPT. Larger $V$ slightly improves treegraph convergence ($7{,}498 \to 6{,}715$ steps to $95\%$), so we pick $V=60$. Smaller sticky ratio ($6.67\%$, i.e., $120+8$) converges fastest on both stargraph ($6{,}974$ steps to $99\%$) and treegraph ($12{,}496$ steps to $99\%$; $99.66\%$ full $100\text{k}$ test accuracy and $98.37\%$ hop-1 test accuracy), since fewer replayed slots preserve faster traversal of fresh examples.
+
+\subsection{Masking vs.\ Sticky-Batch vs.\ Combined}
+Fig.~\ref{fig:mask_sticky} and Table~\ref{tab:main_comp} compare masking, sticky-batch, and both combined. On stargraph, masking alone and sticky+mask beat Muon GPT ($11{,}679$ and $11{,}595$ vs.\ $14{,}164$ steps to $99\%$), though sticky-only is still much faster ($6{,}974$ steps). On treegraph, masking and sticky+mask both lag behind sticky-only and fail to cross $99\%$ moving-average accuracy by step $20{,}000$. As expected, masking out random path-edge tokens makes targets unrecoverable, corrupting the log-likelihood score used by sticky-batch sampling.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.49\textwidth]{media/hyp_masking_sticky_comb_stargraph.png}\hfill
+\includegraphics[width=0.49\textwidth]{media/hyp_masking_sticky_comb_treegraph.png}
+\caption{Muon GPT vs.\ masking, sticky-batch, and sticky+mask on stargraph (left) and treegraph (right).}
+\label{fig:mask_sticky}
+\end{figure*}
+
+\subsection{Main Comparison and Token-Wise Convergence}
+Figs.~\ref{fig:main_comp}, \ref{fig:det_star}, and~\ref{fig:det_tree} and Table~\ref{tab:main_comp} compare BST (Muon), GPT (Muon), and Sticky-Batch GPT (Muon) across both datasets, including per-position breakdowns.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.49\textwidth]{media/comp_bst_gpt_aug_best_stargraph.png}\hfill
+\includegraphics[width=0.49\textwidth]{media/comp_bst_gpt_aug_best_treegraph.png}
+\caption{Main comparison of BST (Muon), GPT (Muon), and Sticky-Batch GPT (Muon) on stargraph (left) and treegraph (right).}
+\label{fig:main_comp}
+\end{figure*}
+
+\begin{table}[t]
+\centering
+\caption{Main Comparison Under Muon Optimizer}
+\label{tab:main_comp}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}llcccccc@{}}
+\toprule
+\textbf{Dataset} & \textbf{Method} & \textbf{Step $\ge 90\%$} & \textbf{Step $\ge 95\%$} & \textbf{Step $\ge 99\%$} & \textbf{Hop-1 $\ge 95\%$} & \textbf{Val@20k} & \textbf{Hop-1 Val@20k} \\
+\midrule
+\multirow{5}{*}{Stargraph} & BST (Muon) & $11{,}462$ & $11{,}791$ & $11{,}923$ & $11{,}887$ & $\mathbf{1.0000}$ & $\mathbf{1.000}$ \\
+ & GPT (Muon) & $12{,}139$ & $12{,}500$ & $14{,}164$ & $14{,}350$ & $0.9942$ & $0.960$ \\
+ & AugGPT Mask Only & $8{,}048$ & $8{,}541$ & $11{,}679$ & $12{,}380$ & $0.9975$ & $0.990$ \\
+ & AugGPT Sticky+Mask & $8{,}191$ & $9{,}574$ & $11{,}595$ & $11{,}746$ & $0.9967$ & $0.980$ \\
+ & AugGPT Sticky Only & $\mathbf{5{,}300}$ & $\mathbf{5{,}863}$ & $\mathbf{6{,}974}$ & $\mathbf{7{,}136}$ & $0.9975$ & $0.990$ \\
+\midrule
+\multirow{5}{*}{Treegraph} & BST (Muon) & $12{,}438$ & $18{,}155$ & --- & --- & $0.9730$ & $0.870$ \\
+ & GPT (Muon) & $3{,}973$ & $9{,}142$ & $17{,}281$ & $17{,}356$ & $0.9950$ & $0.970$ \\
+ & AugGPT Mask Only & $3{,}145$ & $10{,}370$ & --- & $19{,}867$ & $\mathbf{0.9975}$ & $\mathbf{0.985}$ \\
+ & AugGPT Sticky+Mask & $3{,}162$ & $10{,}310$ & --- & --- & $0.9950$ & $0.975$ \\
+ & AugGPT Sticky Only & $\mathbf{2{,}692}$ & $\mathbf{6{,}500}$ & $\mathbf{12{,}496}$ & $\mathbf{12{,}746}$ & $0.9967$ & $\mathbf{0.985}$ \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\begin{figure}[p]
+\centering
+\includegraphics[width=\columnwidth]{media/det_gpt_muon_stargraph.png}\\[0.3em]
+\includegraphics[width=\columnwidth]{media/det_bst_muon_stargraph.png}\\[0.3em]
+\includegraphics[width=\columnwidth]{media/det_aug_sticky_only_stargraph.png}
+\caption{Per-position accuracy on stargraph for GPT (Muon, top), BST (Muon, middle), and Sticky-Batch GPT (Muon, bottom). Target pos $64$ (\texttt{Pred.\ at pos 63} in plot) holds at $0.20$ until the phase transition.}
+\label{fig:det_star}
+\end{figure}
+
+\begin{figure}[p]
+\centering
+\includegraphics[width=\columnwidth]{media/det_gpt_muon_treegraph.png}\\[0.3em]
+\includegraphics[width=\columnwidth]{media/det_bst_muon_treegraph.png}\\[0.3em]
+\includegraphics[width=\columnwidth]{media/det_aug_sticky_only_treegraph.png}
+\caption{Per-position accuracy on treegraph for GPT (Muon, top), BST (Muon, middle), and Sticky-Batch GPT (Muon, bottom). Target pos $64$ (\texttt{Pred.\ at pos 63} in plot) and pos $65$ (\texttt{Pred.\ at pos 64} in plot) show long-tailed convergence.}
+\label{fig:det_tree}
+\end{figure}
+
+On stargraph, every target position except the first hop (pos $64$) reaches $100\%$ early, leaving pos $64$ at the $20\%$ guess rate until the model learns lookahead; sticky-batch breaks out around step $5{,}000$, roughly $2\times$ earlier than Muon GPT and BST. On treegraph, easy low-degree trees let pos $64$ jump to $\sim 0.70$ quickly, followed by a long tail on high-degree trees. Here BST lags behind ($87.0\%$ hop-1 val at step $20\text{k}$), whereas sticky-batch pushes through the long tail to $99\%$ by step $12{,}496$, significantly faster than GPT as visible in Fig.~\ref{fig:main_comp}.
+
+
+
+\section{Conclusion and Future Work}
+
+Small $8$-layer GPT models solve both stargraph and treegraph without BST's $2.35\times$ parameter count or $\sim 5\times$ step-time cost. Muon fixes BST's AdamW convergence failure on stargraph, while importance-weighted sticky-batch sampling on a plain GPT backbone achieves the fastest convergence on both stargraph ($6{,}974$ steps to $99\%$) and long-tailed treegraph ($12{,}496$ steps to $99\%$; $99.66\%$ test accuracy) at normal GPT speed.
+
+When training data is abundant, sticky-batch sampling alone gives the best speedup. When data is scarce, token masking provides $O(T)$ virtual data augmentation, whereas sticky-batch sampling slows down fresh-epoch traversal because replayed samples occupy part of the fixed batch. Future work should focus on how to robustly pair masking with sticky-batch sampling under scarce-data scenarios; plausible approaches include computing sticky importance scores on an unmasked pass, or replacing the normality assumption with a distribution that better reflects the masked posterior likelihood.
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}

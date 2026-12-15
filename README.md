@@ -30,6 +30,9 @@ This will generate a tree instead of a stargraph, with 50% chance of flipping ed
 
 ## Model configuration families:
 
+Note that the configurations directly under config/ are from the original paper.
+Our configuration files lies under preset/.
+
 ### GPT (Baseline)
 #### gpt.yaml
 GPT model with SGD optimizer
@@ -44,8 +47,26 @@ BST model with Muon optimizer
 
 
 ### Transformer with Sampling & Gradient Augmentation
-#### augmented_lambda.yaml
-GPT model with both sampling and gradient augmentations
+#### aug_gpt_06pct.yaml
+GPT model with sampling augmentation via sticky batch for hyperparam tuning - 6% relative to raw batch size
+#### aug_gpt_15pct.yaml
+GPT model with sampling augmentation via sticky batch for hyperparam tuning - 15% relative to raw batch size
+#### aug_gpt_33pct.yaml
+GPT model with sampling augmentation via sticky batch for hyperparam tuning - 33% relative to raw batch size
+#### aug_gpt_1robin.yaml
+GPT model with sampling augmentation via sticky batch for hyperparam tuning - sampled sticky batch will be in effect after 1 epoches
+#### aug_gpt_12robin.yaml
+GPT model with sampling augmentation via sticky batch for hyperparam tuning - sampled sticky batch will be in effect after 12 epoches
+#### aug_gpt_30robin.yaml
+GPT model with sampling augmentation via sticky batch for hyperparam tuning - sampled sticky batch will be in effect after 30 epoches
+#### aug_gpt_60robin.yaml
+GPT model with sampling augmentation via sticky batch for hyperparam tuning - sampled sticky batch will be in effect after 60 epoches
+#### aug_gpt_mask_only.yaml
+GPT model with mask data/grad augmentation only
+#### aug_gpt_sticky_mask.yaml
+GPT model with mask data/grad augmentation paired up with sticky batch best-hyperparam sample augmentation
+#### aug_gpt_sticky_only.yaml
+GPT model with sticky batch best-hyperparam sample augmentation only
 
 
 
@@ -66,7 +87,7 @@ This will show detailed breakdown of both **overall and token-wise accuracies** 
 > python visualize_pair_accuracy.py "out/RUN_A|out/RUN_B"
 This will show side-by-side comparison of **overall accuracies** for training-time convergence line and eval-time metric points over time.
 
-The argument is "|" separated output directory/directories (parent dir. of materialized_config.yaml). See commands.txt for preset usages.
+The argument is "|" separated output directory/directories (parent dir. of materialized_config.yaml). **See commands.txt for training commands and metric graphing based on preset configs**.
 
 (If using windows python venv, run these first:)
 > Set-ExecutionPolicy Unrestricted -Scope Process
